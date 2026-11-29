@@ -330,6 +330,14 @@ enum Command {
         /// Read from this replica, never write to it.
         #[arg(long)]
         read_only: bool,
+        /// The host that holds the replica, recorded on verified receipts.
+        #[arg(long)]
+        host: Option<String>,
+        /// The storage failure domain recorded on verified receipts. A receipt
+        /// is independently durable only when this differs from this host's
+        /// local domain.
+        #[arg(long)]
+        storage_domain: Option<String>,
         /// Only the prefix to push or verify.
         #[arg(long, default_value = "")]
         prefix: String,
@@ -1039,6 +1047,8 @@ fn run() -> anyhow::Result<()> {
             endpoint,
             listen,
             read_only,
+            host,
+            storage_domain,
             prefix,
             history,
             dry_run,
@@ -1182,7 +1192,13 @@ fn run() -> anyhow::Result<()> {
                         }
                         match source.fetch(id, 0) {
                             Ok(bytes) if ContentId::from_bytes(&bytes) == *id => {
-                                vfs.record_replica_receipt(id, &destination, bytes.len() as u64)?;
+                                vfs.record_replica_receipt_with(
+                                    id,
+                                    &destination,
+                                    bytes.len() as u64,
+                                    host.as_deref().unwrap_or(""),
+                                    storage_domain.as_deref().unwrap_or(""),
+                                )?;
                                 verified += 1;
                                 outcomes.push(serde_json::json!({
                                     "content_id": id.to_string(),

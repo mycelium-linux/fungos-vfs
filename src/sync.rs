@@ -1412,8 +1412,15 @@ pub fn pull_over_ssh(
     let cursor = vfs.sync_cursor()?;
     // A store that holds nothing asks for the state: an empty cursor would
     // otherwise be read as "the whole log", which a store whose writes were all
-    // acknowledged answers with nothing at all.
-    let mut request = if cursor.is_empty() {
+    // acknowledged answers with nothing at all. A store that has placeholders
+    // also needs the state when content is requested: its cursor may already
+    // cover the metadata-only pull that created them, so a delta would never
+    // carry the missing bytes.
+    // A state/snapshot carries no placeholder semantics, so only ask for it
+    // when bytes are wanted. Metadata-only pulls use the delta path; a later
+    // content pull sees the placeholders and asks for state.
+    let needs_state = want_content && (cursor.is_empty() || !vfs.placeholders("")?.is_empty());
+    let mut request = if needs_state {
         SyncRequest::state(cursor, limit)
     } else {
         SyncRequest::new(cursor, limit)
@@ -1425,10 +1432,10 @@ pub fn pull_over_ssh(
     let role = remote_role
         .map(|role| format!(" --role {}", shell_quote(role)))
         .unwrap_or_default();
+    let root = shell_quote(remote_root);
     let command = format!(
-        "{} --root {} sync serve{}",
-        remote_bin,
-        shell_quote(remote_root),
+        "if [ ! -d {root} ]; then echo 'remote VFS root does not exist: {root}' >&2; exit 66; fi; {} --root {root} sync serve{}",
+        shell_quote(remote_bin),
         role
     );
     let mut child = ssh_command()

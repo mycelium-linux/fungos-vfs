@@ -238,9 +238,18 @@ pub struct ReplicaReceipt {
     pub content_id: ContentId,
     /// The replica name from `.fungos/replicas.json`.
     pub destination: String,
+    /// The host that held the verified copy, when the verifier knew it.
+    pub host: String,
+    /// The storage failure domain, e.g. a host or bucket. Two destinations
+    /// with the same domain are not independent copies.
+    pub storage_domain: String,
     pub size: u64,
     pub verified_at_ms: i64,
 }
+
+/// How long a verified replica receipt is considered current for eviction.
+/// Older receipts are `stale` and do not justify deleting the local copy.
+pub const REPLICA_RECEIPT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// What a write claims about the state it is replacing.
 ///
@@ -358,6 +367,17 @@ fn host_name() -> Option<String> {
 #[cfg(not(unix))]
 fn host_name() -> Option<String> {
     non_empty_env(&["HOSTNAME", "COMPUTERNAME"])
+}
+
+/// The local failure domain used for receipt independence checks.
+///
+/// `FUNGOS_STORAGE_DOMAIN` lets a host or bucket expose a deliberate domain;
+/// otherwise the hostname is the conservative local domain. An unknown host is
+/// not allowed to make a receipt independent.
+fn local_storage_domain() -> String {
+    non_empty_env(&["FUNGOS_STORAGE_DOMAIN"])
+        .or_else(host_name)
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[cfg(test)]
@@ -888,6 +908,8 @@ impl Vfs {
              CREATE TABLE IF NOT EXISTS replica_receipts(
                content_id TEXT NOT NULL,
                destination TEXT NOT NULL,
+               host TEXT NOT NULL DEFAULT '',
+               storage_domain TEXT NOT NULL DEFAULT '',
                size INTEGER NOT NULL,
                verified_at_ms INTEGER NOT NULL,
                PRIMARY KEY(content_id, destination)
@@ -978,6 +1000,14 @@ impl Vfs {
         // predates it reads every file as a plain, non-executable file rather
         // than guessing from the bytes.
         self.ensure_column("files", "mode", "INTEGER NOT NULL DEFAULT 420")?;
+        // A receipt without a host/domain is legacy/unknown and must not count
+        // as an independent copy for eviction.
+        self.ensure_column("replica_receipts", "host", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column(
+            "replica_receipts",
+            "storage_domain",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
 
         // Receipts were keyed on origin, which two stores on one host share.
         // The table is only a record of what has been applied, so rebuilding it
@@ -1607,24 +1637,65 @@ impl Vfs {
         destination: &str,
         size: u64,
     ) -> Result<(), VfsError> {
+        self.record_replica_receipt_with(content_id, destination, size, "", "")
+    }
+
+    /// Record a verified receipt with the host and storage failure domain that
+    /// actually answered. A receipt with an empty domain is legacy/unknown and
+    /// is deliberately not independent evidence.
+    pub fn record_replica_receipt_with(
+        &self,
+        content_id: &ContentId,
+        destination: &str,
+        size: u64,
+        host: &str,
+        storage_domain: &str,
+    ) -> Result<(), VfsError> {
         if destination.trim().is_empty() {
             return Err(VfsError::Config(
                 "a replica receipt needs a destination name".to_owned(),
             ));
         }
         self.db.execute(
-            "INSERT INTO replica_receipts(content_id,destination,size,verified_at_ms)
-             VALUES(?1,?2,?3,?4)
+            "INSERT INTO replica_receipts(content_id,destination,host,storage_domain,size,verified_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6)
              ON CONFLICT(content_id,destination) DO UPDATE SET
+               host=excluded.host, storage_domain=excluded.storage_domain,
                size=excluded.size, verified_at_ms=excluded.verified_at_ms",
             params![
                 content_id.to_string(),
                 destination.trim(),
+                host.trim(),
+                storage_domain.trim(),
                 size as i64,
                 now_ms()
             ],
         )?;
         Ok(())
+    }
+
+    /// Whether a current verified receipt exists on a domain independent of
+    /// this machine. Legacy receipts with no host/domain, stale receipts, and
+    /// receipts from the local storage domain all fail closed.
+    pub fn has_independent_verified_receipt(
+        &self,
+        content_id: &ContentId,
+        size: u64,
+    ) -> Result<bool, VfsError> {
+        let now = now_ms();
+        let cutoff = now.saturating_sub(REPLICA_RECEIPT_MAX_AGE_MS);
+        let local_domain = local_storage_domain();
+        let found: bool = self.db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM replica_receipts
+               WHERE content_id=?1 AND size=?2 AND verified_at_ms>=?3
+                 AND trim(host)<>'' AND trim(storage_domain)<>''
+                 AND lower(storage_domain)<>lower(?4)
+             )",
+            params![content_id.to_string(), size as i64, cutoff, local_domain],
+            |row| row.get(0),
+        )?;
+        Ok(found)
     }
 
     /// Every verified replica receipt for one content id, newest first.
@@ -1633,7 +1704,7 @@ impl Vfs {
         content_id: &ContentId,
     ) -> Result<Vec<ReplicaReceipt>, VfsError> {
         let mut statement = self.db.prepare(
-            "SELECT content_id,destination,size,verified_at_ms
+            "SELECT content_id,destination,host,storage_domain,size,verified_at_ms
              FROM replica_receipts WHERE content_id=?1
              ORDER BY verified_at_ms DESC, destination",
         )?;
@@ -1641,8 +1712,10 @@ impl Vfs {
             Ok(ReplicaReceipt {
                 content_id: ContentId(row.get(0)?),
                 destination: row.get(1)?,
-                size: row.get::<_, i64>(2)? as u64,
-                verified_at_ms: row.get(3)?,
+                host: row.get(2)?,
+                storage_domain: row.get(3)?,
+                size: row.get::<_, i64>(4)? as u64,
+                verified_at_ms: row.get(5)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
@@ -2274,6 +2347,14 @@ impl Vfs {
             if total <= max_bytes {
                 break;
             }
+            let id = ContentId(content_id.clone());
+            // A cache entry may be the only local copy of a build artifact.
+            // Do not forget it unless a current receipt proves an independent
+            // verified copy exists. Unknown/stale/same-domain receipts fail
+            // closed.
+            if !self.has_independent_verified_receipt(&id, size)? {
+                continue;
+            }
             self.db
                 .execute("DELETE FROM cache WHERE content_id=?1", params![content_id])?;
             total = total.saturating_sub(size);
@@ -2312,6 +2393,11 @@ impl Vfs {
             let entry = self
                 .file(&path)?
                 .ok_or_else(|| VfsError::NotFound(path.clone()))?;
+            // Last-copy protection: a present file is only evicted after a
+            // current verified receipt on an independent storage domain.
+            if !self.has_independent_verified_receipt(&entry.content_id, entry.size)? {
+                continue;
+            }
             self.db.execute(
                 "UPDATE files SET hydration='placeholder' WHERE path=?1",
                 params![path],
@@ -2718,7 +2804,10 @@ mod tests {
         assert!(!object_files(&cas).is_empty(), "gc kept the object");
         assert!(vfs.content(&id).is_ok());
 
-        // Forgetting the entry makes the bytes collectable on the next pass.
+        // Forgetting the entry makes the bytes collectable on the next pass,
+        // but only after an independent verified copy exists.
+        vfs.record_replica_receipt_with(&id, "neo", 4096, "neo", "neo-domain")
+            .unwrap();
         assert_eq!(vfs.evict_cache_to(0).unwrap(), 1);
         assert!(vfs.cache_entries().unwrap().is_empty());
         assert_eq!(vfs.cached_bytes().unwrap(), 0);
@@ -2741,6 +2830,10 @@ mod tests {
             .put_cache("target/two", &vec![3u8; 1000], "application/octet-stream")
             .expect("put two");
         assert_eq!(vfs.cached_bytes().unwrap(), 3000);
+        for id in [&first, &second] {
+            vfs.record_replica_receipt_with(id, "neo", 1000, "neo", "neo-storage-domain")
+                .unwrap();
+        }
 
         // Down to 2000: one unpinned entry goes, and it is the least recently
         // used one, not the largest and not the oldest-created.
@@ -2761,6 +2854,78 @@ mod tests {
         assert_eq!(vfs.evict_cache_to(0).unwrap(), 1);
         assert_eq!(vfs.cached_bytes().unwrap(), 1000);
         let _ = temp;
+    }
+
+    #[test]
+    fn eviction_refuses_last_copy_without_independent_receipt() {
+        let (_temp, mut vfs) = workspace();
+        vfs.put(
+            "notes/last.step",
+            b"only copy",
+            "application/step",
+            Expect::Any,
+        )
+        .unwrap();
+        assert_eq!(vfs.evict_to(0).unwrap(), 0);
+        assert_eq!(vfs.get("notes/last.step").unwrap(), b"only copy");
+    }
+
+    #[test]
+    fn eviction_fails_closed_on_same_host_unknown_and_stale_receipts() {
+        let (_temp, mut vfs) = workspace();
+        vfs.put("notes/a.step", b"a", "application/step", Expect::Any)
+            .unwrap();
+        let entry = vfs.file("notes/a.step").unwrap().unwrap();
+        let local = local_storage_domain();
+        vfs.record_replica_receipt_with(
+            &entry.content_id,
+            "same-host",
+            entry.size,
+            "same-host",
+            &local,
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.evict_to(0).unwrap(),
+            0,
+            "same domain is not independent"
+        );
+
+        vfs.record_replica_receipt(&entry.content_id, "legacy", entry.size)
+            .unwrap();
+        assert_eq!(vfs.evict_to(0).unwrap(), 0, "unknown domain fails closed");
+
+        vfs.record_replica_receipt_with(
+            &entry.content_id,
+            "remote",
+            entry.size,
+            "remote",
+            "remote-domain",
+        )
+        .unwrap();
+        vfs.db
+            .execute(
+                "UPDATE replica_receipts SET verified_at_ms=0 WHERE content_id=?1 AND destination='remote'",
+                params![entry.content_id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(vfs.evict_to(0).unwrap(), 0, "stale receipt fails closed");
+        assert_eq!(vfs.get("notes/a.step").unwrap(), b"a");
+    }
+
+    #[test]
+    fn independent_current_receipt_allows_eviction() {
+        let (_temp, mut vfs) = workspace();
+        vfs.put("notes/a.step", b"a", "application/step", Expect::Any)
+            .unwrap();
+        let entry = vfs.file("notes/a.step").unwrap().unwrap();
+        vfs.record_replica_receipt_with(&entry.content_id, "neo", entry.size, "neo", "neo-domain")
+            .unwrap();
+        assert_eq!(vfs.evict_to(0).unwrap(), 1);
+        assert!(matches!(
+            vfs.get("notes/a.step"),
+            Err(VfsError::NotHydrated(_))
+        ));
     }
 
     #[test]
@@ -3093,6 +3258,15 @@ mod tests {
         cache.lease("big.bin", "reader", 60_000).unwrap();
         assert_eq!(cache.evict_to(0).unwrap(), 0);
         cache.release("big.bin", "reader").unwrap();
+        cache
+            .record_replica_receipt_with(
+                &entry.content_id,
+                "neo",
+                entry.size,
+                "neo",
+                "neo-storage-domain",
+            )
+            .unwrap();
         assert_eq!(cache.evict_to(0).unwrap(), 1);
         assert!(matches!(
             cache.get("big.bin"),
