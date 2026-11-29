@@ -228,6 +228,20 @@ pub struct Version {
     pub origin: String,
 }
 
+/// Proof that one replica answered for one content id at a known time.
+///
+/// A receipt is written only after the source was read back and the bytes were
+/// verified against `content_id`. It is deliberately separate from `pinned` and
+/// `leases`: those protect this root's local copy, not a remote copy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplicaReceipt {
+    pub content_id: ContentId,
+    /// The replica name from `.fungos/replicas.json`.
+    pub destination: String,
+    pub size: u64,
+    pub verified_at_ms: i64,
+}
+
 /// What a write claims about the state it is replacing.
 ///
 /// A version number fences writers on one store, because it is a local counter
@@ -871,6 +885,15 @@ impl Vfs {
                recorded_at_ms INTEGER NOT NULL,
                PRIMARY KEY(content_id, destination)
              );
+             CREATE TABLE IF NOT EXISTS replica_receipts(
+               content_id TEXT NOT NULL,
+               destination TEXT NOT NULL,
+               size INTEGER NOT NULL,
+               verified_at_ms INTEGER NOT NULL,
+               PRIMARY KEY(content_id, destination)
+             );
+             CREATE INDEX IF NOT EXISTS replica_receipts_destination
+               ON replica_receipts(destination, verified_at_ms);
              CREATE TABLE IF NOT EXISTS changes(
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                path TEXT NOT NULL,
@@ -1572,6 +1595,98 @@ impl Vfs {
         let mut entry = current;
         entry.path = to;
         Ok(entry)
+    }
+
+    /// Record that `destination` answered for `content_id` and the bytes were
+    /// verified by the caller. This is the durable receipt the replica path was
+    /// missing: a pin says this root will keep a local copy; a receipt says a
+    /// named replica actually returned the bytes at a known time.
+    pub fn record_replica_receipt(
+        &self,
+        content_id: &ContentId,
+        destination: &str,
+        size: u64,
+    ) -> Result<(), VfsError> {
+        if destination.trim().is_empty() {
+            return Err(VfsError::Config(
+                "a replica receipt needs a destination name".to_owned(),
+            ));
+        }
+        self.db.execute(
+            "INSERT INTO replica_receipts(content_id,destination,size,verified_at_ms)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(content_id,destination) DO UPDATE SET
+               size=excluded.size, verified_at_ms=excluded.verified_at_ms",
+            params![
+                content_id.to_string(),
+                destination.trim(),
+                size as i64,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every verified replica receipt for one content id, newest first.
+    pub fn replica_receipts(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Vec<ReplicaReceipt>, VfsError> {
+        let mut statement = self.db.prepare(
+            "SELECT content_id,destination,size,verified_at_ms
+             FROM replica_receipts WHERE content_id=?1
+             ORDER BY verified_at_ms DESC, destination",
+        )?;
+        let rows = statement.query_map(params![content_id.to_string()], |row| {
+            Ok(ReplicaReceipt {
+                content_id: ContentId(row.get(0)?),
+                destination: row.get(1)?,
+                size: row.get::<_, i64>(2)? as u64,
+                verified_at_ms: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
+    }
+
+    /// Every receipt for the current content id of one path.
+    pub fn replica_receipts_for_path(&self, path: &str) -> Result<Vec<ReplicaReceipt>, VfsError> {
+        let path = normalize_path(path)?;
+        let entry = self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))?;
+        self.replica_receipts(&entry.content_id)
+    }
+
+    /// Content ids in the namespace, deduplicated.
+    ///
+    /// Current files are always included. `history` also includes every content
+    /// id in `versions`, which is what makes a backup cover historical versions
+    /// rather than only the current head.
+    pub fn content_ids(&self, prefix: &str, history: bool) -> Result<Vec<ContentId>, VfsError> {
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            normalize_path(prefix)?
+        };
+        let like = format!("{prefix}%");
+        let mut ids = BTreeSet::new();
+        {
+            let mut statement = self
+                .db
+                .prepare("SELECT content_id FROM files WHERE path LIKE ?1")?;
+            let rows = statement.query_map(params![like.clone()], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                ids.insert(ContentId(row?));
+            }
+        }
+        if history {
+            let mut statement = self
+                .db
+                .prepare("SELECT DISTINCT content_id FROM versions WHERE path LIKE ?1")?;
+            let rows = statement.query_map(params![like], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                ids.insert(ContentId(row?));
+            }
+        }
+        Ok(ids.into_iter().collect())
     }
 
     pub fn set_pinned(&self, path: &str, pinned: bool) -> Result<(), VfsError> {
@@ -2406,6 +2521,54 @@ mod tests {
         let cas = temp.path().join("cas");
         let vfs = Vfs::open_with(temp.path().join("root"), NodeRole::Full, Some(&cas)).unwrap();
         (temp, vfs)
+    }
+
+    #[test]
+    fn replica_receipts_are_persisted_and_history_is_collectable() {
+        let (temp, mut vfs) = workspace();
+        let first = vfs
+            .put("notes/a", b"one", "text/plain", Expect::Any)
+            .unwrap();
+        let second = vfs
+            .put("notes/a", b"two", "text/plain", Expect::Any)
+            .unwrap();
+        let ids = vfs.content_ids("notes", true).unwrap();
+        assert!(ids.contains(&first.content_id));
+        assert!(ids.contains(&second.content_id));
+        assert_eq!(ids.len(), 2, "both heads are needed by a history backup");
+
+        vfs.record_replica_receipt(&first.content_id, "shelf", 3)
+            .unwrap();
+        let receipts = vfs.replica_receipts(&first.content_id).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].destination, "shelf");
+        assert_eq!(receipts[0].size, 3);
+        assert!(receipts[0].verified_at_ms > 0);
+        assert!(vfs.replica_receipts(&second.content_id).unwrap().is_empty());
+        assert!(
+            vfs.replica_receipts_for_path("notes/a").unwrap().is_empty(),
+            "path receipts follow the current head, not an older version"
+        );
+        vfs.record_replica_receipt(&second.content_id, "shelf", 3)
+            .unwrap();
+        assert_eq!(
+            vfs.replica_receipts_for_path("notes/a").unwrap()[0].content_id,
+            second.content_id
+        );
+        drop(vfs);
+
+        // A receipt survives a reopen: it is durable evidence, not a process
+        // cache. Pinning is deliberately not involved.
+        let reopened = Vfs::open_with(
+            temp.path().join("root"),
+            NodeRole::Full,
+            Some(&temp.path().join("cas")),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.replica_receipts(&first.content_id).unwrap()[0].destination,
+            "shelf"
+        );
     }
 
     #[test]

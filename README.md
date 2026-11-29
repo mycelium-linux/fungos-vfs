@@ -500,13 +500,26 @@ an order; content does not.
 fungos-vfs --root ~/fungos replica add --name shelf --path /Volumes/RAID/fungos
 fungos-vfs --root ~/fungos replica add --name peer  --path ~/mnt/neo/fungos --read-only
 fungos-vfs --root ~/fungos replica list
-fungos-vfs --root ~/fungos replica push            # everything present, by content id
+fungos-vfs --root ~/fungos replica push            # current files, by content id
+fungos-vfs --root ~/fungos replica push --history  # + every content id in versions
 fungos-vfs --root ~/fungos replica push --dry-run
+
+# Read every named replica back and persist a receipt for each verified object.
+fungos-vfs --root ~/fungos replica verify
+fungos-vfs --root ~/fungos replica verify --history
 ```
 
 The list lives in `<root>/.fungos/replicas.json`, device-local on purpose: a RAID
 path is not a fact that travels with a namespace, and a bucket is reached with this
 machine's credentials.
+
+`replica verify` is the receipt path. It reads from each destination, verifies the
+whole digest, and writes `content_id, destination, size, verified_at_ms` to the
+root's `replica_receipts` table. A pin protects a local copy from eviction; a lease
+protects an open file. Neither is a receipt, and neither is a backup. Use
+`--history` when the backup must cover every version, not only the current head.
+A provider that cannot fetch an object larger than its configured object limit
+reports `missing-or-failed`; that is a real coverage gap, not a verified copy.
 
 Three properties are load-bearing:
 

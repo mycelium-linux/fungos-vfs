@@ -146,6 +146,12 @@ impl Replicas {
         self.sources.iter().map(|source| source.name()).collect()
     }
 
+    /// Every configured source, for a caller that must verify each destination
+    /// individually instead of racing them.
+    pub fn sources(&self) -> impl Iterator<Item = &Arc<dyn Replica>> {
+        self.sources.iter()
+    }
+
     /// One source by name, so a single replica can be served or asked about
     /// without going through the whole set.
     #[must_use]
