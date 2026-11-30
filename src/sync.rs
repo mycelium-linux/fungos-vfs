@@ -797,6 +797,7 @@ impl Vfs {
                     &op.path,
                     bytes,
                     current.as_ref(),
+                    op.media_type.as_deref(),
                     &op.actor,
                     &op.origin,
                     &op.worktree,
@@ -1835,6 +1836,27 @@ mod tests {
             ApplyOutcome::Duplicate
         );
         assert_eq!(b.history("f.md").unwrap().len(), 1, "one write, not two");
+    }
+
+    #[test]
+    fn a_remote_put_keeps_the_senders_media_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = pair(dir.path());
+        a.put("notes/asset.txt", b"plain text", "text/plain", Expect::Any)
+            .unwrap();
+
+        let request = SyncRequest::new(b.sync_cursor().unwrap(), 100);
+        let response = a.serve_sync(&request).unwrap();
+        assert_eq!(response.ops.len(), 1);
+        assert_eq!(response.ops[0].media_type.as_deref(), Some("text/plain"));
+        assert_eq!(b.apply_sync(&response).unwrap().len(), 1);
+        assert_eq!(
+            b.file("notes/asset.txt")
+                .unwrap()
+                .expect("synced file")
+                .media_type,
+            "text/plain"
+        );
     }
 
     #[test]

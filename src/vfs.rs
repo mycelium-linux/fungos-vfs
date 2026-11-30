@@ -1879,6 +1879,7 @@ impl Vfs {
             &divergence.path,
             &bytes,
             current.as_ref(),
+            None,
             &stamp.actor,
             &stamp.origin,
             &worktree,
@@ -1916,7 +1917,15 @@ impl Vfs {
         let copy = crate::sync::conflict_path(path, store, detected_at_ms);
         let current = self.file(&copy)?;
         let worktree = self.worktree.clone();
-        self.apply_put(&copy, bytes, current.as_ref(), actor, origin, &worktree)?;
+        self.apply_put(
+            &copy,
+            bytes,
+            current.as_ref(),
+            None,
+            actor,
+            origin,
+            &worktree,
+        )?;
 
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
@@ -1968,11 +1977,13 @@ impl Vfs {
     /// The op is already in the origin's log; recording it again here would
     /// make every store re-broadcast every op it ever received, and the log
     /// would grow with echoes instead of events.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_put(
         &mut self,
         path: &str,
         bytes: &[u8],
         current: Option<&FileEntry>,
+        media_type: Option<&str>,
         actor: &str,
         origin: &str,
         worktree: &str,
@@ -1980,8 +1991,9 @@ impl Vfs {
         let path = normalize_path(path)?;
         let content_id = self.blobs.put(bytes)?;
         let version = self.next_version(&path)?;
-        let media_type = current
-            .map(|entry| entry.media_type.clone())
+        let media_type = media_type
+            .map(str::to_owned)
+            .or_else(|| current.map(|entry| entry.media_type.clone()))
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let now = now_ms();
         let tx = self.db.transaction()?;
