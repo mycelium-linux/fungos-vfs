@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::Write,
     path::PathBuf,
@@ -9,7 +9,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use fungos_vfs::{
     Anchor, ApplyOutcome, BlockId, CheckoutOptions, CommentFile, ContentId, Doc, DocFile, Docx,
-    Expect, Hydration, NodeRole, PathPolicy, RecordOptions, ReplicaConfig, ReplicaSpec, SourceMode,
+    Expect, NodeRole, PathPolicy, RecordOptions, ReplicaConfig, ReplicaSpec, SourceMode,
     SyncServer, Transcript, Vfs, attach_project, checkout, export_dir, import_pi,
     import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc, materialize,
     migrate_storage_with_cas, pull_over_quic, pull_over_ssh, record, request_pull, to_markdown,
@@ -309,7 +309,7 @@ enum Command {
     /// Where content is replicated besides this machine: disks, and adapters
     /// over the same trait for buckets and nodes.
     Replica {
-        /// `add`, `list`, `remove`, `push`, or `serve`.
+        /// `add`, `list`, `remove`, `push`, `verify`, or `serve`.
         mode: String,
         /// The replica's name, for `add` and `remove`.
         #[arg(long)]
@@ -330,9 +330,20 @@ enum Command {
         /// Read from this replica, never write to it.
         #[arg(long)]
         read_only: bool,
-        /// Only the prefix to push.
+        /// The host that holds the replica, recorded on verified receipts.
+        #[arg(long)]
+        host: Option<String>,
+        /// The storage failure domain recorded on verified receipts. A receipt
+        /// is independently durable only when this differs from this host's
+        /// local domain.
+        #[arg(long)]
+        storage_domain: Option<String>,
+        /// Only the prefix to push or verify.
         #[arg(long, default_value = "")]
         prefix: String,
+        /// Include every content id in history, not only current files.
+        #[arg(long)]
+        history: bool,
         /// Report what `push` would upload, and upload nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1036,7 +1047,10 @@ fn run() -> anyhow::Result<()> {
             endpoint,
             listen,
             read_only,
+            host,
+            storage_domain,
             prefix,
+            history,
             dry_run,
             json,
         } => match mode.as_str() {
@@ -1102,21 +1116,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 // Pushed by content id, not by path: the same bytes live under
                 // many paths, and a namespace entry is a name for content, not
-                // the content itself.
-                let mut seen: BTreeSet<String> = BTreeSet::new();
-                let mut ids: Vec<ContentId> = Vec::new();
-                for entry in vfs.list(&prefix)? {
-                    if entry.hydration != Hydration::Present {
-                        continue;
-                    }
-                    if seen.insert(entry.content_id.to_string()) {
-                        ids.push(entry.content_id);
-                    }
-                }
+                // the content itself. With `--history`, every version id is
+                // included too, so a backup covers more than the current head.
+                let ids = vfs.content_ids(&prefix, history)?;
                 let mut outcomes: Vec<serde_json::Value> = Vec::new();
                 let mut added = 0;
                 let mut already = 0;
                 let mut failed = 0;
+                let mut missing_local = 0;
                 for id in &ids {
                     if dry_run {
                         outcomes.push(serde_json::json!({
@@ -1125,7 +1132,18 @@ fn run() -> anyhow::Result<()> {
                         }));
                         continue;
                     }
-                    let bytes = vfs.content(id)?;
+                    let bytes = match vfs.content(id) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            missing_local += 1;
+                            outcomes.push(serde_json::json!({
+                                "content_id": id.to_string(),
+                                "outcome": "missing-local",
+                                "detail": error.to_string(),
+                            }));
+                            continue;
+                        }
+                    };
                     for outcome in replicas.put_all(id, &bytes) {
                         match outcome.outcome {
                             "added" => added += 1,
@@ -1141,8 +1159,82 @@ fn run() -> anyhow::Result<()> {
                     serde_json::json!({
                         "replicas": replicas.names(),
                         "content_ids": ids.len(),
+                        "history": history,
                         "added": added,
                         "already": already,
+                        "failed": failed,
+                        "missing_local": missing_local,
+                        "dry_run": dry_run,
+                        "outcomes": outcomes,
+                    })
+                );
+            }
+            "verify" => {
+                let config = ReplicaConfig::load(&cli.root)?;
+                let replicas = config.build()?;
+                if replicas.is_empty() {
+                    anyhow::bail!("no replicas configured; nothing to verify");
+                }
+                let ids = vfs.content_ids(&prefix, history)?;
+                let mut outcomes: Vec<serde_json::Value> = Vec::new();
+                let mut verified = 0usize;
+                let mut failed = 0usize;
+                for id in &ids {
+                    for source in replicas.sources() {
+                        let destination = source.name().to_owned();
+                        if dry_run {
+                            outcomes.push(serde_json::json!({
+                                "content_id": id.to_string(),
+                                "destination": destination,
+                                "outcome": "would-verify",
+                            }));
+                            continue;
+                        }
+                        match source.fetch(id, 0) {
+                            Ok(bytes) if ContentId::from_bytes(&bytes) == *id => {
+                                vfs.record_replica_receipt_with(
+                                    id,
+                                    &destination,
+                                    bytes.len() as u64,
+                                    host.as_deref().unwrap_or(""),
+                                    storage_domain.as_deref().unwrap_or(""),
+                                )?;
+                                verified += 1;
+                                outcomes.push(serde_json::json!({
+                                    "content_id": id.to_string(),
+                                    "destination": destination,
+                                    "outcome": "verified",
+                                    "size": bytes.len(),
+                                }));
+                            }
+                            Ok(_) => {
+                                failed += 1;
+                                outcomes.push(serde_json::json!({
+                                    "content_id": id.to_string(),
+                                    "destination": destination,
+                                    "outcome": "digest-mismatch",
+                                }));
+                            }
+                            Err(error) => {
+                                failed += 1;
+                                outcomes.push(serde_json::json!({
+                                    "content_id": id.to_string(),
+                                    "destination": destination,
+                                    "outcome": "missing-or-failed",
+                                    "detail": error.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "replicas": replicas.names(),
+                        "content_ids": ids.len(),
+                        "destinations": replicas.names().len(),
+                        "history": history,
+                        "verified": verified,
                         "failed": failed,
                         "dry_run": dry_run,
                         "outcomes": outcomes,
@@ -1169,7 +1261,9 @@ fn run() -> anyhow::Result<()> {
                 server.serve(&*source)?;
             }
             other => {
-                anyhow::bail!("replica mode must be add, list, remove, push or serve, not {other}")
+                anyhow::bail!(
+                    "replica mode must be add, list, remove, push, verify or serve, not {other}"
+                )
             }
         },
         Command::Session {
