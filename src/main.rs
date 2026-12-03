@@ -3,18 +3,23 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use clap::{Parser, Subcommand};
 use fungos_vfs::{
     Anchor, ApplyOutcome, BlockId, CheckoutOptions, CommentFile, ContentId, Doc, DocFile, Docx,
-    Expect, NodeRole, PathPolicy, RecordOptions, ReplicaConfig, ReplicaSpec, SourceMode,
-    SyncServer, Transcript, Vfs, attach_project, checkout, export_dir, import_pi,
-    import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc, materialize,
-    migrate_storage_with_cas, pull_over_quic, pull_over_ssh, record, request_pull, to_markdown,
-    to_operator, worktree_changes, worktrees,
+    DurabilityConfig, DurabilityNode, Expect, NodeRole, PathPolicy, ProbeAnswer, RecordOptions,
+    ReplicaConfig, ReplicaSpec, SourceMode, SyncServer, Transcript, Vfs, attach_project, checkout,
+    durability, export_dir, import_pi, import_pi_incremental, ingest_dir_with_policy,
+    list_projects, load_doc, materialize, migrate_storage_with_cas, pull_over_quic, pull_over_ssh,
+    record, request_pull, to_markdown, to_operator, worktree_changes, worktrees,
 };
+use unibus::client::{Client, ClientConfig};
+
+mod durability_unibus;
+use durability_unibus::UnibusProbe;
 
 #[derive(Parser)]
 #[command(version, about = "Local-first content-addressed VFS for fungOS")]
@@ -78,6 +83,32 @@ enum Command {
         path: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Read-only durability metadata for one or more paths.
+    ///
+    /// Local state is always read. Remote full nodes are asked over
+    /// `unibus.content.available.v1` unless `--no-probe` is set. A node that
+    /// does not answer is `unknown`, never `absent`.
+    Durability {
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        /// Read paths from a newline-delimited file, one path per line.
+        #[arg(long)]
+        paths_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Skip the replica probe and report local state only.
+        #[arg(long)]
+        no_probe: bool,
+        /// Deployment durability config. Defaults to <root>/.fungos/durability.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override the Unibus client config from the durability config.
+        #[arg(long)]
+        unibus_config: Option<PathBuf>,
+        /// Per-node probe timeout in milliseconds.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
     },
     History {
         path: String,
@@ -439,6 +470,23 @@ enum Command {
     },
 }
 
+fn unibus_probe(config: &DurabilityConfig) -> Result<UnibusProbe, String> {
+    let path = config
+        .unibus_config
+        .as_ref()
+        .ok_or_else(|| "no unibus_config; remote nodes cannot be probed".to_string())?;
+    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let mut client_config: ClientConfig = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    client_config.resolve_token_file(path);
+    let client =
+        Client::connect(client_config).map_err(|error| format!("connect Unibus hub: {error:#}"))?;
+    Ok(UnibusProbe::new(
+        Arc::new(client),
+        Duration::from_millis(config.probe_timeout_ms),
+    ))
+}
+
 /// Milliseconds since the epoch, as this process reads the clock.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -571,6 +619,83 @@ fn run() -> anyhow::Result<()> {
                     entry.pinned,
                     entry.content_id
                 );
+            }
+        }
+        Command::Durability {
+            paths: mut requested,
+            paths_file,
+            json,
+            no_probe,
+            config: config_path,
+            unibus_config,
+            timeout_ms,
+        } => {
+            if let Some(file) = paths_file {
+                let text = fs::read_to_string(&file)?;
+                requested.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            if requested.is_empty() {
+                anyhow::bail!("durability needs at least one path or --paths-file");
+            }
+            let mut config = match config_path {
+                Some(path) => DurabilityConfig::from_path(&path)?,
+                None => DurabilityConfig::load(&cli.root)?,
+            };
+            if let Some(ms) = timeout_ms {
+                config.probe_timeout_ms = ms;
+            }
+            if let Some(path) = unibus_config {
+                config.unibus_config = Some(path);
+            }
+
+            enum Transport {
+                Ready(UnibusProbe),
+                Unavailable(String),
+            }
+            let transport = if no_probe {
+                None
+            } else if config.nodes.iter().any(|node| !node.local) {
+                Some(match unibus_probe(&config) {
+                    Ok(probe) => Transport::Ready(probe),
+                    Err(reason) => Transport::Unavailable(reason),
+                })
+            } else {
+                None
+            };
+            let mut probe_fn = |node: &DurabilityNode, id: &ContentId| match &transport {
+                Some(Transport::Ready(probe)) => probe.probe(node.probe_id(), id),
+                Some(Transport::Unavailable(reason)) => ProbeAnswer::Unknown(reason.clone()),
+                None => ProbeAnswer::Unknown("probe not requested".to_string()),
+            };
+            let mut values = Vec::with_capacity(requested.len());
+            for path in &requested {
+                let value = if transport.is_some() {
+                    durability::for_path(&vfs, path, &config, Some(&mut probe_fn))?
+                } else {
+                    durability::for_path(&vfs, path, &config, None)?
+                };
+                values.push(value);
+            }
+            if json {
+                if values.len() == 1 {
+                    println!("{}", serde_json::to_string_pretty(&values[0])?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&values)?);
+                }
+            } else {
+                for value in values {
+                    println!(
+                        "{}\t{}\t{}",
+                        value.path,
+                        value.verdict.as_str(),
+                        value.verdict_reason
+                    );
+                }
             }
         }
         Command::History { path, json } => {

@@ -9,8 +9,9 @@ use std::{
 };
 
 use fungos_vfs::{
-    CONTENT_DATA_KIND, CONTENT_ERROR_KIND, CONTENT_FETCH_KIND, ContentData, ContentError,
-    ContentFetch, Vfs, VfsError,
+    CONTENT_AVAILABLE_KIND, CONTENT_DATA_KIND, CONTENT_ERROR_KIND, CONTENT_FETCH_KIND,
+    ContentAvailable, ContentAvailableRequest, ContentData, ContentError, ContentFetch, Vfs,
+    VfsError,
 };
 use unibus::{Message, PeerSession, client::Client};
 
@@ -77,6 +78,49 @@ impl ContentService {
     }
 
     /// Synchronous TCP/hub loop. Runs until the client disconnects.
+    /// Answer a read-only availability probe without touching the blob bytes.
+    ///
+    /// A namespace entry with no local copy is `placeholder`, not `absent`:
+    /// the content is known and named, but this node cannot serve it. A node
+    /// with no entry at all answers `not_found`, which the probe reports as
+    /// `absent`.
+    pub fn available(
+        &self,
+        request: &ContentAvailableRequest,
+    ) -> Result<ContentAvailable, ContentError> {
+        if let Err(error) = request.validate() {
+            return Err(ContentError {
+                request_id: request.request_id.clone(),
+                code: "invalid_request".into(),
+                detail: error.to_string(),
+            });
+        }
+        let vfs = self.vfs.lock().expect("content vfs poisoned");
+        let Some(entry) =
+            vfs.find_by_content(&request.content_id)
+                .map_err(|error| ContentError {
+                    request_id: request.request_id.clone(),
+                    code: "internal".into(),
+                    detail: error.to_string(),
+                })?
+        else {
+            return Err(ContentError {
+                request_id: request.request_id.clone(),
+                code: "not_found".into(),
+                detail: request.content_id.to_string(),
+            });
+        };
+        Ok(ContentAvailable {
+            request_id: request.request_id.clone(),
+            content_id: entry.content_id,
+            size: entry.size,
+            media_type: entry.media_type,
+            locators: Vec::new(),
+            hydration: entry.hydration.to_string(),
+            pinned: entry.pinned,
+        })
+    }
+
     pub fn serve_client(&self, client: &Client) -> Result<(), String> {
         loop {
             let Some((envelope, payload)) = client
@@ -86,27 +130,55 @@ impl ContentService {
                 thread::sleep(Duration::from_millis(1));
                 continue;
             };
-            if !payload.is_empty() || envelope.message.kind != CONTENT_FETCH_KIND {
+            if !payload.is_empty() {
                 continue;
             }
-            let fetch: ContentFetch = match serde_json::from_value(envelope.message.body.into()) {
-                Ok(fetch) => fetch,
-                Err(error) => {
-                    eprintln!("unibus content: bad fetch body: {error}");
-                    continue;
+            let (kind, body, bytes) = match envelope.message.kind.as_str() {
+                CONTENT_FETCH_KIND => {
+                    let fetch: ContentFetch =
+                        match serde_json::from_value(envelope.message.body.into()) {
+                            Ok(fetch) => fetch,
+                            Err(error) => {
+                                eprintln!("unibus content: bad fetch body: {error}");
+                                continue;
+                            }
+                        };
+                    match self.handle(&fetch) {
+                        Ok((data, bytes)) => (
+                            CONTENT_DATA_KIND,
+                            serde_json::to_value(data).map_err(|error| error.to_string())?,
+                            bytes,
+                        ),
+                        Err(error) => (
+                            CONTENT_ERROR_KIND,
+                            serde_json::to_value(error).map_err(|error| error.to_string())?,
+                            Vec::new(),
+                        ),
+                    }
                 }
-            };
-            let (kind, body, bytes) = match self.handle(&fetch) {
-                Ok((data, bytes)) => (
-                    CONTENT_DATA_KIND,
-                    serde_json::to_value(data).map_err(|error| error.to_string())?,
-                    bytes,
-                ),
-                Err(error) => (
-                    CONTENT_ERROR_KIND,
-                    serde_json::to_value(error).map_err(|error| error.to_string())?,
-                    Vec::new(),
-                ),
+                CONTENT_AVAILABLE_KIND => {
+                    let request: ContentAvailableRequest =
+                        match serde_json::from_value(envelope.message.body.into()) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                eprintln!("unibus content: bad available body: {error}");
+                                continue;
+                            }
+                        };
+                    match self.available(&request) {
+                        Ok(data) => (
+                            CONTENT_AVAILABLE_KIND,
+                            serde_json::to_value(data).map_err(|error| error.to_string())?,
+                            Vec::new(),
+                        ),
+                        Err(error) => (
+                            CONTENT_ERROR_KIND,
+                            serde_json::to_value(error).map_err(|error| error.to_string())?,
+                            Vec::new(),
+                        ),
+                    }
+                }
+                _ => continue,
             };
             let mut reply = client
                 .envelope(Some(&envelope.producer_id), Message::new(kind, body))
@@ -133,27 +205,55 @@ impl ContentService {
                 .receive()
                 .await
                 .map_err(|error| format!("receive content request: {error}"))?;
-            if !payload.is_empty() || envelope.message.kind != CONTENT_FETCH_KIND {
+            if !payload.is_empty() {
                 continue;
             }
-            let fetch: ContentFetch = match serde_json::from_value(envelope.message.body.into()) {
-                Ok(fetch) => fetch,
-                Err(error) => {
-                    eprintln!("unibus content: bad peer fetch body: {error}");
-                    continue;
+            let (kind, body, bytes) = match envelope.message.kind.as_str() {
+                CONTENT_FETCH_KIND => {
+                    let fetch: ContentFetch =
+                        match serde_json::from_value(envelope.message.body.into()) {
+                            Ok(fetch) => fetch,
+                            Err(error) => {
+                                eprintln!("unibus content: bad peer fetch body: {error}");
+                                continue;
+                            }
+                        };
+                    match self.handle(&fetch) {
+                        Ok((data, bytes)) => (
+                            CONTENT_DATA_KIND,
+                            serde_json::to_value(data).map_err(|error| error.to_string())?,
+                            bytes,
+                        ),
+                        Err(error) => (
+                            CONTENT_ERROR_KIND,
+                            serde_json::to_value(error).map_err(|error| error.to_string())?,
+                            Vec::new(),
+                        ),
+                    }
                 }
-            };
-            let (kind, body, bytes) = match self.handle(&fetch) {
-                Ok((data, bytes)) => (
-                    CONTENT_DATA_KIND,
-                    serde_json::to_value(data).map_err(|error| error.to_string())?,
-                    bytes,
-                ),
-                Err(error) => (
-                    CONTENT_ERROR_KIND,
-                    serde_json::to_value(error).map_err(|error| error.to_string())?,
-                    Vec::new(),
-                ),
+                CONTENT_AVAILABLE_KIND => {
+                    let request: ContentAvailableRequest =
+                        match serde_json::from_value(envelope.message.body.into()) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                eprintln!("unibus content: bad peer available body: {error}");
+                                continue;
+                            }
+                        };
+                    match self.available(&request) {
+                        Ok(data) => (
+                            CONTENT_AVAILABLE_KIND,
+                            serde_json::to_value(data).map_err(|error| error.to_string())?,
+                            Vec::new(),
+                        ),
+                        Err(error) => (
+                            CONTENT_ERROR_KIND,
+                            serde_json::to_value(error).map_err(|error| error.to_string())?,
+                            Vec::new(),
+                        ),
+                    }
+                }
+                _ => continue,
             };
             let mut reply = unibus::Envelope::new(
                 &envelope.installation_id,
@@ -221,6 +321,42 @@ mod tests {
         let (data, payload) = service.handle(&tail).unwrap();
         assert_eq!(payload, bytes[4032..]);
         assert!(data.eof);
+    }
+
+    #[test]
+    fn availability_reports_present_pinned_and_placeholder() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        let entry = vfs
+            .put(
+                "asset.bin",
+                b"payload",
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        vfs.set_pinned("asset.bin", true).unwrap();
+        let service = ContentService::new(vfs);
+        let available = service
+            .available(&ContentAvailableRequest {
+                request_id: "probe-1".into(),
+                content_id: entry.content_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(available.request_id, "probe-1");
+        assert_eq!(available.content_id, entry.content_id);
+        assert_eq!(available.hydration, "present");
+        assert!(available.pinned);
+        assert_eq!(available.size, 7);
+
+        let missing = service
+            .available(&ContentAvailableRequest {
+                request_id: "probe-2".into(),
+                content_id: ContentId::from_bytes(b"missing"),
+            })
+            .unwrap_err();
+        assert_eq!(missing.code, "not_found");
     }
 
     #[test]

@@ -1771,6 +1771,38 @@ impl Vfs {
         Ok(())
     }
 
+    /// The live lease for a path, if there is one.
+    ///
+    /// Expired rows are deliberately invisible: a lease that has run out no
+    /// longer protects an open file, and reporting it would make a reader think
+    /// eviction is still blocked.
+    pub fn active_lease(&self, path: &str) -> Result<Option<Lease>, VfsError> {
+        let path = normalize_path(path)?;
+        self.db
+            .query_row(
+                "SELECT owner,expires_at_ms FROM leases WHERE path=?1 AND expires_at_ms>?2",
+                params![path, now_ms()],
+                |row| {
+                    Ok(Lease {
+                        path: path.clone(),
+                        owner: row.get(0)?,
+                        expires_at_ms: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(VfsError::from)
+    }
+
+    /// Whether this root's GC would keep a content id.
+    ///
+    /// Uses the same reachable set as [`Self::gc`], not a second opinion: a
+    /// durability answer that says "GC would keep it" must be true of the GC
+    /// that actually runs.
+    pub fn is_gc_reachable(&self, content_id: &ContentId) -> Result<bool, VfsError> {
+        Ok(reachable_in(&self.db)?.contains(content_id))
+    }
+
     /// Record that what is under `prefix` was published to `destination`.
     ///
     /// An export is a promise that this content exists somewhere outside the

@@ -75,6 +75,58 @@ let source = UnibusHydrator::new(client, Some("content-node".into()));
 let bytes = vfs.get_or_hydrate("big.bin", &source)?;
 ```
 
+## Durability
+
+`fungos-vfs durability` answers one question per path: is this content safe,
+where does it live, and what could still lose it? The object is computed here,
+not by the client:
+
+```sh
+fungos-vfs --root ~/fungos-node durability artifacts/muse-test.txt --json
+fungos-vfs --root ~/fungos-node durability artifacts/muse-test.txt --json --no-probe
+fungos-vfs --root ~/fungos-node durability --paths-file /tmp/paths --json --no-probe
+```
+
+`--no-probe` reads local state only and reports every remote node as `unknown`.
+The default asks each configured full node over `unibus.content.available.v1`,
+bounded by `<root>/.fungos/durability.json`'s `probe_timeout_ms`. The probe never
+moves bytes. A node that times out or cannot be reached is `unknown`, never
+`absent`.
+
+The config is device-local:
+
+```json
+{
+  "serving_node": "studio",
+  "probe_timeout_ms": 1500,
+  "unibus_config": "/home/avery/.config/unibus/studio.json",
+  "nodes": [
+    {"name": "studio", "role": "full", "local": true},
+    {"name": "agora-one", "role": "full", "destination": "agora-content"},
+    {"name": "laptop", "role": "cache"}
+  ]
+}
+```
+
+Only nodes in this file are asked. A node that is missing is not silently
+dropped; it is absent from the deployment answer. A node present but silent is
+`unknown`.
+
+Verdict rules v1:
+
+- `unknown` if any configured full node did not answer, or the replica state
+  cannot be established. Unknown wins over a partial count.
+- `durable` if at least two full nodes report `present`, or one full node
+  reports `present` and is pinned there.
+- `degraded` if exactly one full node has the bytes and is unpinned, or the
+  local entry is a placeholder with a present full-node replica.
+- `at-risk` if the bytes are only on a cache node, or the local full node has
+  them unpinned and this root's GC would not keep that content id.
+
+`gc_reachable` uses the same reachable set as `gc`: current present entries,
+pinned entries, versions, and exports. A lease is reported only while it is
+live; expired leases are invisible.
+
 ## Native filesystem
 
 ```sh

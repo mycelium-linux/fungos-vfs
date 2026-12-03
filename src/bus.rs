@@ -61,13 +61,47 @@ pub struct ContentError {
     pub detail: String,
 }
 
+/// Ask a content node whether it holds one content id.
+///
+/// This is a read-only probe: it never moves bytes. It shares the content
+/// channel so a provider only has to answer one more L2 kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentAvailableRequest {
+    pub request_id: String,
+    pub content_id: ContentId,
+}
+
+impl ContentAvailableRequest {
+    pub fn validate(&self) -> Result<(), VfsError> {
+        if self.request_id.is_empty() || self.request_id.len() > 128 {
+            return Err(VfsError::InvalidPath("invalid request_id".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContentAvailable {
+    /// Echoed so a probe can correlate a reply with its request.
+    #[serde(default)]
+    pub request_id: String,
     pub content_id: ContentId,
     pub size: u64,
     pub media_type: String,
     pub locators: Vec<String>,
+    /// `present` or `placeholder`. A node with a namespace entry but no local
+    /// blob answers `placeholder`; that is not the same as `present`.
+    #[serde(default = "default_hydration")]
+    pub hydration: String,
+    /// Pinned on the answering node. A single pinned full node is durable.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+fn default_hydration() -> String {
+    "present".to_string()
 }
 
 #[cfg(test)]

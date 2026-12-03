@@ -30,6 +30,9 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The `durability` probe is a read-only L2 question over the same content
+# channel hydration uses. It never moves bytes.
+unibus = { git = "https://github.com/fungOS-linux/unibus.git", rev = "89f7e5eda8426c13d6e7d71a433b0d82d2c37392" }
 thiserror = "2"
 # The container. Only the deflate codec is wanted: an OOXML part is never stored
 # with anything else, and pulling in zopfli would buy nothing but compile time.

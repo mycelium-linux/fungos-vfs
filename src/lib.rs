@@ -13,6 +13,7 @@ mod content;
 mod crdt;
 mod doc;
 pub mod docx;
+pub mod durability;
 mod hydrate;
 mod path;
 mod pi;
@@ -35,7 +36,8 @@ mod worktree;
 pub use anchor::{Anchor, Comment, CommentBook, CommentOp, Resolution, Stamp, Thread};
 pub use bus::{
     CONTENT_AVAILABLE_KIND, CONTENT_DATA_KIND, CONTENT_ERROR_KIND, CONTENT_FETCH_KIND,
-    ContentAvailable, ContentData, ContentError, ContentFetch, MAX_CONTENT_BYTES, MAX_RANGE_BYTES,
+    ContentAvailable, ContentAvailableRequest, ContentData, ContentError, ContentFetch,
+    MAX_CONTENT_BYTES, MAX_RANGE_BYTES,
 };
 pub use carry::{CARRY_REF, Carried, ensure_commit as ensure_carried_commit};
 pub use cid::{CODEC_DAG_CBOR, CODEC_RAW, cid_bytes, cid_string, content_id_to_cid};
@@ -46,6 +48,10 @@ pub use doc::{
     DocFile, Reconciled, load as load_doc, ops_key as doc_ops_key, snapshot_key as doc_snapshot_key,
 };
 pub use docx::{Docx, ImportReport as DocxImportReport, ReadReport as DocxReadReport};
+pub use durability::{
+    DEFAULT_PROBE_TIMEOUT_MS, DURABILITY_CONFIG_FILE, Durability, DurabilityConfig, DurabilityNode,
+    LeaseView, PROBE_METHOD, ProbeAnswer, ProbeFn, ReplicaState, VERDICT_RULES_VERSION, Verdict,
+};
 pub use hydrate::Hydrator;
 pub use path::normalize_path;
 pub use pi::{ImportReport, import as import_pi, import_incremental as import_pi_incremental};
