@@ -316,19 +316,23 @@ pub fn for_path(
                 }
                 ProbeAnswer::Absent => (ReplicaState::Absent, Some(probed_at), false),
                 ProbeAnswer::Unknown(reason) => {
-                    unknown_reason.get_or_insert_with(|| {
-                        format!("{} unreachable during probe: {reason}", node.name)
-                    });
+                    if node.full() {
+                        unknown_reason.get_or_insert_with(|| {
+                            format!("{} unreachable during probe: {reason}", node.name)
+                        });
+                    }
                     (ReplicaState::Unknown, None, false)
                 }
             }
         } else {
-            unknown_reason.get_or_insert_with(|| {
-                format!(
-                    "replica probe skipped; {} state cannot be established",
-                    node.name
-                )
-            });
+            if node.full() {
+                unknown_reason.get_or_insert_with(|| {
+                    format!(
+                        "replica probe skipped; {} state cannot be established",
+                        node.name
+                    )
+                });
+            }
             (ReplicaState::Unknown, None, false)
         };
 
@@ -613,6 +617,30 @@ mod tests {
                 .unwrap()
                 .state,
             ReplicaState::Unknown
+        );
+    }
+
+    #[test]
+    fn an_unknown_cache_node_does_not_make_the_answer_unknown() {
+        let (_temp, mut vfs) = workspace();
+        vfs.put("a.txt", b"hello", "text/plain", Expect::Any)
+            .unwrap();
+        let config = config(vec![
+            node("studio", "full", true),
+            node("laptop", "cache", false),
+        ]);
+        let mut probe = |node: &DurabilityNode, _: &ContentId| {
+            assert_eq!(node.name, "laptop");
+            ProbeAnswer::Unknown("timeout".into())
+        };
+        let value = for_path(&vfs, "a.txt", &config, Some(&mut probe)).unwrap();
+        assert_eq!(value.verdict, Verdict::Degraded);
+        assert!(
+            value
+                .replicas
+                .iter()
+                .all(|replica| replica.node != "laptop"),
+            "an unknown cache with no content is not listed"
         );
     }
 
