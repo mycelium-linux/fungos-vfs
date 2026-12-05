@@ -17,22 +17,27 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use fungos_vfs::{ContentBlob, ContentId, NodeRole, Replica, Snapshot, Vfs};
+use fungos_vfs::{ContentBlob, ContentId, NodeRole, Replica, Snapshot, SyncCursor, Vfs};
 use fungos_vfs_r2::{Credentials, R2Replica};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 pub const CHECKPOINT_SCHEMA: &str = "fpl.backup.checkpoint.v1";
+pub const CONTINUATION_SCHEMA: &str = "fpl.backup.continuation.v1";
+pub const DEFAULT_CONTINUATION_KEY: &str = "fpl.backup.continuation.v1";
+pub const CUT_KIND: &str = "checkpoint-boundary";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
+const STAGING_DIR: &str = ".fpl-backup-staging";
 
 #[derive(Clone, Debug)]
 pub struct BackupKey {
@@ -127,6 +132,21 @@ pub struct AuthorityNote {
     pub note: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointCut {
+    /// This is a checkpoint boundary, not a transaction spanning two stores.
+    pub kind: String,
+    /// Always false. VFS and Records are independent stores; the manifest
+    /// commits only after both snapshots are taken and all content is verified.
+    pub cross_store_atomic: bool,
+    /// The VFS snapshot watermark this cut belongs to.
+    pub vfs_watermark: SyncCursor,
+    /// Plaintext ContentId of the Records snapshot.
+    pub records_snapshot_content_id: String,
+    pub records_integrity: String,
+    pub note: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckpointManifest {
     pub schema: String,
@@ -134,6 +154,47 @@ pub struct CheckpointManifest {
     pub vfs: VfsCheckpoint,
     pub records: RecordsCheckpoint,
     pub authority: AuthorityNote,
+    /// Present on new checkpoints. Older manifests decode with `None`; the
+    /// restore path does not pretend an old manifest had a cut it never had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<CheckpointCut>,
+}
+
+/// The canonical-Records continuation pointer.
+///
+/// It lives in the Records `meta` table, not in a new database. A pointer is
+/// committed only after every ciphertext named by the checkpoint manifest has
+/// been fetched and hash-verified. A previous pointer is never deleted or
+/// overwritten by a stale worker: `generation` and the expected generation are
+/// the compare-and-swap fence.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinuationPointer {
+    pub schema: String,
+    pub key: String,
+    pub generation: u64,
+    pub previous_backup_id: Option<String>,
+    pub backup_id: String,
+    pub key_id: String,
+    pub vfs_namespace: String,
+    /// Every ciphertext object the manifest names, including the manifest.
+    pub content_ids: Vec<String>,
+    pub cut: CheckpointCut,
+    pub committed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinuationCommit {
+    pub pointer: ContinuationPointer,
+    pub already_committed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContinuationOptions {
+    pub key: String,
+    /// The generation this worker read before uploading. `None` means "expect
+    /// no pointer"; `Some(n)` means "expect exactly generation n". A different
+    /// current generation fences this attempt instead of silently overwriting.
+    pub expected_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +209,8 @@ pub struct CheckpointReceipt {
     pub records_bytes: u64,
     pub records_integrity: String,
     pub key_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<ContinuationCommit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,9 +232,29 @@ pub struct CheckpointOptions {
     pub s3: S3Config,
     pub key: BackupKey,
     pub namespace: String,
+    /// `None` keeps the old create-only behaviour. The product path passes
+    /// `Some(..)` so the durable checkpoint is acknowledged in canonical
+    /// Records only after verification.
+    pub continuation: Option<ContinuationOptions>,
 }
 
 pub fn create_checkpoint(options: &CheckpointOptions) -> Result<CheckpointReceipt> {
+    // Read the continuation generation before uploading. If another worker
+    // commits while this one is uploading, the compare-and-swap at commit time
+    // fences this attempt rather than overwriting a newer continuation.
+    let expected_generation = match &options.continuation {
+        Some(continuation) => Some(match continuation.expected_generation {
+            Some(generation) => generation,
+            None => read_continuation(&options.records_db, &continuation.key)?
+                .map_or(0, |pointer| pointer.generation),
+        }),
+        None => None,
+    };
+
+    // The Records `VACUUM INTO` is staged in a tool-owned directory. A normal
+    // return removes it; a crash leaves it for the next create to reap by PID.
+    let staging = StagingDir::new(&options.records_db)?;
+
     let vfs = Vfs::open_with(&options.vfs_root, NodeRole::Full, options.cas.as_deref())
         .with_context(|| format!("open VFS root {}", options.vfs_root.display()))?;
     let snapshot = vfs.snapshot().context("read VFS snapshot")?;
@@ -188,11 +271,21 @@ pub fn create_checkpoint(options: &CheckpointOptions) -> Result<CheckpointReceip
         objects.push(object);
     }
 
-    let records = backup_records_db(&options.records_db)?;
+    let records = backup_records_db(&options.records_db, staging.path())?;
     let records_id = ContentId::from_bytes(&records.bytes);
     let (records_object, records_ciphertext) =
         encrypt_object(&options.key, "records", &records_id, &records.bytes)?;
     upload(&options.s3, &records_object, &records_ciphertext)?;
+
+    let cut = CheckpointCut {
+        kind: CUT_KIND.to_string(),
+        cross_store_atomic: false,
+        vfs_watermark: snapshot.watermark.clone(),
+        records_snapshot_content_id: records_id.to_string(),
+        records_integrity: records.integrity.clone(),
+        note: "A checkpoint boundary, not a transaction spanning VFS and Records.                Each snapshot is internally consistent; the manifest and continuation                pointer commit only after every named ciphertext has been verified.                There is no cross-store ACID claim."
+            .to_string(),
+    };
 
     let manifest = CheckpointManifest {
         schema: CHECKPOINT_SCHEMA.to_string(),
@@ -211,6 +304,7 @@ pub fn create_checkpoint(options: &CheckpointOptions) -> Result<CheckpointReceip
             included: false,
             note: "Backup carries VFS content and Records data only. Identity, fleet membership, grants and revocations remain with the canonical authority owners and are not restored by this tool.".to_string(),
         },
+        cut: Some(cut.clone()),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).context("encode checkpoint manifest")?;
     let (manifest_object, manifest_ciphertext) = encrypt_object(
@@ -220,6 +314,42 @@ pub fn create_checkpoint(options: &CheckpointOptions) -> Result<CheckpointReceip
         &manifest_bytes,
     )?;
     upload(&options.s3, &manifest_object, &manifest_ciphertext)?;
+
+    let replica = options.s3.replica();
+    let mut all_objects: Vec<&EncryptedObject> = objects.iter().collect();
+    all_objects.push(&records_object);
+    all_objects.push(&manifest_object);
+    verify_available(&replica, &options.key, &all_objects)?;
+    maybe_crash("before-pointer");
+
+    let continuation = match &options.continuation {
+        Some(continuation) => {
+            let pointer = ContinuationPointer {
+                schema: CONTINUATION_SCHEMA.to_string(),
+                key: continuation.key.clone(),
+                generation: 0,
+                previous_backup_id: None,
+                backup_id: manifest_object.ciphertext_content_id.clone(),
+                key_id: options.key.key_id(),
+                vfs_namespace: options.namespace.clone(),
+                content_ids: all_objects
+                    .iter()
+                    .map(|object| object.ciphertext_content_id.clone())
+                    .collect(),
+                cut,
+                committed_at_ms: now_ms(),
+            };
+            let commit = commit_continuation(
+                &options.records_db,
+                &continuation.key,
+                pointer,
+                expected_generation.unwrap_or(0),
+                || verify_available(&replica, &options.key, &all_objects),
+            )?;
+            Some(commit)
+        }
+        None => None,
+    };
 
     Ok(CheckpointReceipt {
         schema: CHECKPOINT_SCHEMA.to_string(),
@@ -235,6 +365,7 @@ pub fn create_checkpoint(options: &CheckpointOptions) -> Result<CheckpointReceip
         records_bytes: records.bytes.len() as u64,
         records_integrity: records.integrity,
         key_id: options.key.key_id(),
+        continuation,
     })
 }
 
@@ -391,7 +522,232 @@ fn decrypt_object(key: &BackupKey, kind: &str, ciphertext: &[u8]) -> Result<Vec<
     Ok(plaintext.to_vec())
 }
 
-fn backup_records_db(path: &Path) -> Result<RecordsBackup> {
+/// Fetch every ciphertext the manifest names and verify its content id.
+///
+/// This runs before the pointer commit and again inside the commit transaction.
+/// The second check is deliberately before the canonical Records write: a
+/// pointer must not name content this worker has not just seen from the replica.
+fn verify_available(
+    replica: &R2Replica,
+    key: &BackupKey,
+    objects: &[&EncryptedObject],
+) -> Result<()> {
+    for object in objects {
+        let expected = ContentId::parse(&object.ciphertext_content_id)
+            .with_context(|| format!("parse content id {}", object.ciphertext_content_id))?;
+        let bytes = replica
+            .fetch(&expected, object.size)
+            .with_context(|| format!("verify available {}", object.ciphertext_content_id))?;
+        let actual = ContentId::from_bytes(&bytes);
+        if actual != expected {
+            bail!(
+                "checkpoint object {} fetched as {}",
+                object.ciphertext_content_id,
+                actual
+            );
+        }
+        let plaintext = decrypt_object(key, &object.kind, &bytes)
+            .with_context(|| format!("decrypt verify {}", object.ciphertext_content_id))?;
+        let plaintext_id = ContentId::from_bytes(&plaintext);
+        if plaintext_id.to_string() != object.plaintext_content_id {
+            bail!(
+                "checkpoint object {} decrypts to {}, expected {}",
+                object.ciphertext_content_id,
+                plaintext_id,
+                object.plaintext_content_id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Read the continuation pointer from the canonical Records `meta` table.
+///
+/// A Records database without a `meta` table has no pointer. That is not an
+/// error: it is a store that has never committed a checkpoint.
+pub fn read_continuation(records_db: &Path, key: &str) -> Result<Option<ContinuationPointer>> {
+    if !records_db.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open(records_db)
+        .with_context(|| format!("open canonical Records {}", records_db.display()))?;
+    read_continuation_from(&conn, key)
+}
+
+fn read_continuation_from(conn: &Connection, key: &str) -> Result<Option<ContinuationPointer>> {
+    let has_meta: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if has_meta.is_none() {
+        return Ok(None);
+    }
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key=?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let pointer: ContinuationPointer =
+        serde_json::from_str(&value).context("decode continuation pointer")?;
+    if pointer.schema != CONTINUATION_SCHEMA {
+        bail!(
+            "unsupported continuation schema {} for key {key}",
+            pointer.schema
+        );
+    }
+    if pointer.key != key {
+        bail!(
+            "continuation pointer key {} does not match requested key {key}",
+            pointer.key
+        );
+    }
+    Ok(Some(pointer))
+}
+
+/// Atomically advance the canonical-Records continuation pointer.
+///
+/// This is a compare-and-swap, not a blind overwrite:
+/// * the transaction starts `IMMEDIATE`, so SQLite serialises writers;
+/// * the current generation must equal `expected_generation`;
+/// * `verify` runs inside the transaction, immediately before the write;
+/// * a same-backup replay is an idempotent no-op;
+/// * a crash before or during the write leaves the previous pointer, a crash
+///   after commit leaves the new one.
+pub fn commit_continuation<F>(
+    records_db: &Path,
+    key: &str,
+    mut pointer: ContinuationPointer,
+    expected_generation: u64,
+    verify: F,
+) -> Result<ContinuationCommit>
+where
+    F: FnOnce() -> Result<()>,
+{
+    if pointer.key != key {
+        bail!(
+            "pointer key {} does not match commit key {key}",
+            pointer.key
+        );
+    }
+    let mut conn = Connection::open(records_db)
+        .with_context(|| format!("open canonical Records {}", records_db.display()))?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    let current = read_continuation_from(&tx, key)?;
+    if let Some(current) = &current
+        && current.backup_id == pointer.backup_id
+    {
+        return Ok(ContinuationCommit {
+            pointer: current.clone(),
+            already_committed: true,
+        });
+    }
+    let current_generation = current.as_ref().map_or(0, |pointer| pointer.generation);
+    if current_generation != expected_generation {
+        bail!(
+            "continuation fenced: expected generation {expected_generation}, canonical Records has {current_generation}"
+        );
+    }
+    verify()?;
+    maybe_crash("during-pointer");
+    pointer.generation = current_generation + 1;
+    pointer.previous_backup_id = current.as_ref().map(|pointer| pointer.backup_id.clone());
+    pointer.committed_at_ms = now_ms();
+    let value = serde_json::to_string(&pointer).context("encode continuation pointer")?;
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    tx.commit()?;
+    maybe_crash("after-pointer");
+    Ok(ContinuationCommit {
+        pointer,
+        already_committed: false,
+    })
+}
+
+/// A normal return removes the staging directory. A killed process leaves it
+/// behind; the next create removes directories whose owning PID is gone.
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn new(records_db: &Path) -> Result<Self> {
+        let parent = records_db.parent().unwrap_or_else(|| Path::new("."));
+        let root = parent.join(STAGING_DIR);
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create staging root {}", root.display()))?;
+        cleanup_stale_staging(&root)?;
+        let mut nonce = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| anyhow!("generate staging nonce"))?;
+        let path = root.join(format!("{}-{}", process::id(), hex(&nonce)));
+        fs::create_dir(&path).with_context(|| format!("create staging {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn cleanup_stale_staging(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(pid) = name
+            .split('-')
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A PID that no longer exists cannot still own this staging directory.
+        if pid != process::id() && !Path::new("/proc").join(pid.to_string()).exists() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn maybe_crash(point: &str) {
+    if std::env::var("FUNGOS_VFS_BACKUP_CRASH")
+        .ok()
+        .is_some_and(|value| value == point)
+    {
+        std::process::exit(86);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn maybe_crash(_point: &str) {}
+
+fn backup_records_db(path: &Path, staging: &Path) -> Result<RecordsBackup> {
     if !path.is_file() {
         bail!("Records database {} does not exist", path.display());
     }
@@ -402,8 +758,7 @@ fn backup_records_db(path: &Path) -> Result<RecordsBackup> {
     if integrity != "ok" {
         bail!("refusing to back up Records with integrity_check={integrity}");
     }
-    let temp = tempfile::tempdir().context("create Records snapshot tempdir")?;
-    let snapshot = temp.path().join("records.sqlite3");
+    let snapshot = staging.join("records.sqlite3");
     let escaped = snapshot.to_string_lossy().replace('\'', "''");
     conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
         .context("VACUUM INTO Records snapshot")?;
