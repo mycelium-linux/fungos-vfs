@@ -1,7 +1,11 @@
 # Content and snapshot authorization — increment 1
 
 Date: 2026-12-06. Task: `mycelium-qfsm`. Parent epic: `mycelium-7d68`.
-Status: **bounded first increment; no production cutover.**
+Status: **bounded first increment; no production cutover.** Review PR:
+https://github.com/mycelium-linux/fungos-vfs/pull/17. The matching VFS
+coordination note is
+`fpl/architecture/decisions/2026-12-06-qfsm-content-snapshot-authorization-inc1.md`
+(`blake3:205bbc9390ef543f73d0a805c9e52f3a58acba1b4761d37875734a04623b799c`).
 
 This is the storage-enforcement half of the federated resource-sovereignty ADR
 (`fpl/architecture/decisions/ADR-2026-12-05-federated-fleet-identity-resource-sovereignty.md`)
