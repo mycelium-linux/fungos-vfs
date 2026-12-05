@@ -23,6 +23,7 @@ mod projector;
 mod provider;
 mod quic;
 mod replica;
+mod scribe;
 mod session;
 mod store;
 mod stream;
@@ -62,6 +63,13 @@ pub use quic::{SyncServer, pull_over_quic};
 pub use replica::{
     DiskReplica, Fetched, FetchedRange, Hydrated, Replica, ReplicaConfig, ReplicaSpec, Replicas,
     Replicated, Stored, config_path as replica_config_path,
+};
+pub use scribe::{
+    AudioChunk, Correction, RecordingIndex, RecordingScope, Revision, SCRIBE_SCHEMA, ScribeAppend,
+    Segment, append_audio as append_scribe_audio, append_correction as append_scribe_correction,
+    append_segment as append_scribe_segment, audio_key as scribe_audio_key, delete_recording,
+    load_recording, load_segment, open_recording, recording_key, recording_root,
+    revision_key as scribe_revision_key, search_recording, segment_key as scribe_segment_key,
 };
 pub use session::{
     Role, Session, SessionSummary, ToolCall, Turn, Usage, blob_key as session_blob_key,
