@@ -222,6 +222,8 @@ pub struct RestoreReceipt {
     pub records_bytes: u64,
     pub records_integrity: String,
     pub key_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<ContinuationCommit>,
 }
 
 #[derive(Clone, Debug)]
@@ -454,6 +456,72 @@ pub fn restore_checkpoint(options: &RestoreOptions) -> Result<RestoreReceipt> {
         records_bytes: records_plaintext.len() as u64,
         records_integrity,
         key_id: options.key.key_id(),
+        continuation: None,
+    })
+}
+
+/// Adopt the canonical pointer into a freshly restored Records database.
+///
+/// `resume` restores a checkpoint into a fresh Records file, which may itself
+/// contain an older pointer from the snapshot. The canonical pointer is newer;
+/// copying it exactly (never incrementing, never downgrading a newer one)
+/// makes the restored database safe to use as the next canonical store.
+pub fn adopt_continuation<F>(
+    records_db: &Path,
+    key: &str,
+    pointer: ContinuationPointer,
+    verify: F,
+) -> Result<ContinuationCommit>
+where
+    F: FnOnce() -> Result<()>,
+{
+    if pointer.key != key {
+        bail!("pointer key {} does not match adopt key {key}", pointer.key);
+    }
+    let mut conn = Connection::open(records_db)
+        .with_context(|| format!("open restored Records {}", records_db.display()))?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    let current = read_continuation_from(&tx, key)?;
+    if let Some(current) = &current {
+        if current.backup_id == pointer.backup_id && current.generation == pointer.generation {
+            return Ok(ContinuationCommit {
+                pointer: current.clone(),
+                already_committed: true,
+            });
+        }
+        if current.generation > pointer.generation {
+            bail!(
+                "continuation adopt fenced: restored Records has generation {}, canonical pointer is {}",
+                current.generation,
+                pointer.generation
+            );
+        }
+        if current.generation == pointer.generation && current.backup_id != pointer.backup_id {
+            bail!(
+                "continuation adopt fenced: same generation {} but a different backup",
+                current.generation
+            );
+        }
+    }
+    verify()?;
+    // Adopt the canonical pointer exactly. Its generation, previous link and
+    // commit time are facts from the canonical store; rewriting them here would
+    // make two databases disagree about the same continuation.
+    let value = serde_json::to_string(&pointer).context("encode adopted continuation pointer")?;
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    tx.commit()?;
+    Ok(ContinuationCommit {
+        pointer,
+        already_committed: false,
     })
 }
 

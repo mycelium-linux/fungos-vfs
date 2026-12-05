@@ -22,8 +22,8 @@ use anyhow::Result;
 use fungos_vfs::{Expect, NodeRole, Vfs};
 use fungos_vfs_backup::{
     BackupKey, CheckpointOptions, CheckpointReceipt, ContinuationOptions, DEFAULT_CONTINUATION_KEY,
-    RestoreOptions, S3Config, commit_continuation, create_checkpoint, read_continuation,
-    restore_checkpoint,
+    RestoreOptions, S3Config, adopt_continuation, commit_continuation, create_checkpoint,
+    read_continuation, restore_checkpoint,
 };
 use rusqlite::Connection;
 
@@ -828,5 +828,42 @@ fn missing_content_never_commits_pointer() -> Result<()> {
         )?
         .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn adopted_pointer_is_exact_and_never_downgraded() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let args = create_args(&fixture, true, None);
+    let out = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let p0 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    let restored = fixture.dir.path().join("restored-pointers.sqlite3");
+    let first = adopt_continuation(&restored, DEFAULT_CONTINUATION_KEY, p0.clone(), || Ok(()))?;
+    assert!(!first.already_committed);
+    assert_eq!(first.pointer.generation, p0.generation);
+    assert_eq!(
+        read_continuation(&restored, DEFAULT_CONTINUATION_KEY)?.unwrap(),
+        p0
+    );
+
+    let mut p1 = p0.clone();
+    p1.generation += 1;
+    p1.backup_id = "blake3:next".to_string();
+    adopt_continuation(&restored, DEFAULT_CONTINUATION_KEY, p1.clone(), || Ok(()))?;
+    assert_eq!(
+        read_continuation(&restored, DEFAULT_CONTINUATION_KEY)?.unwrap(),
+        p1
+    );
+    let error = adopt_continuation(&restored, DEFAULT_CONTINUATION_KEY, p0, || Ok(())).unwrap_err();
+    assert!(format!("{error:#}").contains("fenced"));
     Ok(())
 }

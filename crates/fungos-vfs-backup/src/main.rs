@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use fungos_vfs_backup::{
     BackupKey, CheckpointOptions, ContinuationOptions, DEFAULT_CONTINUATION_KEY, RestoreOptions,
-    S3Config, create_checkpoint, read_continuation, restore_checkpoint,
+    S3Config, adopt_continuation, create_checkpoint, read_continuation, restore_checkpoint,
 };
 
 #[derive(Parser)]
@@ -148,8 +148,9 @@ fn main() -> Result<()> {
         } => {
             let pointer = read_continuation(&records_db, &continuation_key)?
                 .ok_or_else(|| anyhow::anyhow!("no durable continuation pointer"))?;
-            let receipt = restore_checkpoint(&RestoreOptions {
-                backup_id: pointer.backup_id,
+            let restored_records = records_out.clone();
+            let mut receipt = restore_checkpoint(&RestoreOptions {
+                backup_id: pointer.backup_id.clone(),
                 s3: S3Config {
                     endpoint,
                     bucket,
@@ -162,6 +163,12 @@ fn main() -> Result<()> {
                 cas,
                 records_out,
             })?;
+            receipt.continuation = Some(adopt_continuation(
+                &restored_records,
+                &continuation_key,
+                pointer,
+                || Ok(()),
+            )?);
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         Command::Restore {
