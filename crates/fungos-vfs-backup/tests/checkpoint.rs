@@ -8,7 +8,8 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,8 +21,9 @@ use std::{
 use anyhow::Result;
 use fungos_vfs::{Expect, NodeRole, Vfs};
 use fungos_vfs_backup::{
-    BackupKey, CheckpointOptions, CheckpointReceipt, RestoreOptions, S3Config, create_checkpoint,
-    restore_checkpoint,
+    BackupKey, CheckpointOptions, CheckpointReceipt, ContinuationOptions, DEFAULT_CONTINUATION_KEY,
+    RestoreOptions, S3Config, adopt_continuation, commit_continuation, create_checkpoint,
+    read_continuation, restore_checkpoint,
 };
 use rusqlite::Connection;
 
@@ -30,6 +32,7 @@ struct FakeS3 {
     bucket: String,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     running: Arc<AtomicBool>,
+    fail_get: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -41,13 +44,15 @@ impl FakeS3 {
         let bucket = "test-bucket".to_string();
         let objects = Arc::new(Mutex::new(BTreeMap::new()));
         let running = Arc::new(AtomicBool::new(true));
+        let fail_get = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&objects);
         let stop = Arc::clone(&running);
+        let fail = Arc::clone(&fail_get);
         let bucket_for_thread = bucket.clone();
         let thread = thread::spawn(move || {
             while stop.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => handle(stream, &state, &bucket_for_thread),
+                    Ok((stream, _)) => handle(stream, &state, &bucket_for_thread, &fail),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
                     }
@@ -60,6 +65,7 @@ impl FakeS3 {
             bucket,
             objects,
             running,
+            fail_get,
             thread: Some(thread),
         }
     }
@@ -97,6 +103,10 @@ impl FakeS3 {
         self.objects.lock().unwrap().remove(&path);
     }
 
+    fn fail_gets(&self) {
+        self.fail_get.store(true, Ordering::SeqCst);
+    }
+
     fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -111,7 +121,12 @@ impl Drop for FakeS3 {
     }
 }
 
-fn handle(mut stream: TcpStream, objects: &Mutex<BTreeMap<String, Vec<u8>>>, bucket: &str) {
+fn handle(
+    mut stream: TcpStream,
+    objects: &Mutex<BTreeMap<String, Vec<u8>>>,
+    bucket: &str,
+    fail_get: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -178,7 +193,9 @@ fn handle(mut stream: TcpStream, objects: &Mutex<BTreeMap<String, Vec<u8>>>, buc
             }
         }
         "GET" => {
-            if let Some(bytes) = objects.lock().unwrap().get(path).cloned() {
+            if fail_get.load(Ordering::SeqCst) {
+                respond(&mut stream, 404, &[]);
+            } else if let Some(bytes) = objects.lock().unwrap().get(path).cloned() {
                 respond(&mut stream, 200, &bytes);
             } else {
                 respond(&mut stream, 404, &[]);
@@ -242,6 +259,7 @@ fn fixture() -> Result<Fixture> {
         s3: fake.s3(),
         key: BackupKey::from_file(&key_file)?,
         namespace: "test".to_string(),
+        continuation: None,
     })?;
     Ok(Fixture {
         _dir: dir,
@@ -418,5 +436,434 @@ fn missing_records_object_is_refused() -> Result<()> {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("fetch") || format!("{error:#}").contains("Records"));
+    Ok(())
+}
+
+/// A source tree plus a canonical Records DB, wired for the real CLI rather than
+/// the library, so the crash points run in a separate process.
+struct CliFixture {
+    dir: tempfile::TempDir,
+    fake: FakeS3,
+    vfs_root: PathBuf,
+    cas: PathBuf,
+    records: PathBuf,
+    key_file: PathBuf,
+}
+
+fn cli_fixture() -> Result<CliFixture> {
+    let dir = tempfile::tempdir()?;
+    let vfs_root = dir.path().join("source-vfs");
+    let cas = dir.path().join("source-cas");
+    {
+        let mut vfs = Vfs::open_with(&vfs_root, NodeRole::Full, Some(&cas))?;
+        vfs.put("base.txt", b"base", "text/plain", Expect::Any)?;
+    }
+    let records = dir.path().join("records.sqlite3");
+    {
+        let conn = Connection::open(&records)?;
+        conn.execute_batch(
+            "CREATE TABLE records(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO records(id, body) VALUES ('base', 'base');",
+        )?;
+    }
+    let key = [0x42u8; 32];
+    let key_file = dir.path().join("backup.key");
+    std::fs::write(&key_file, key)?;
+    Ok(CliFixture {
+        dir,
+        fake: FakeS3::start(),
+        vfs_root,
+        cas,
+        records,
+        key_file,
+    })
+}
+
+fn cli(_fixture: &CliFixture, args: &[&str], crash: Option<&str>) -> Result<std::process::Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fungos-vfs-backup"));
+    command.args(args);
+    if let Some(point) = crash {
+        command.env("FUNGOS_VFS_BACKUP_CRASH", point);
+    }
+    Ok(command.output()?)
+}
+
+fn create_args(fixture: &CliFixture, continuation: bool, expect: Option<u64>) -> Vec<String> {
+    let mut args = vec![
+        "create".to_string(),
+        "--vfs-root".into(),
+        fixture.vfs_root.to_string_lossy().into_owned(),
+        "--cas".into(),
+        fixture.cas.to_string_lossy().into_owned(),
+        "--records-db".into(),
+        fixture.records.to_string_lossy().into_owned(),
+        "--endpoint".into(),
+        fixture.fake.endpoint(),
+        "--bucket".into(),
+        fixture.fake.bucket.clone(),
+        "--access-key".into(),
+        "test-access".into(),
+        "--secret-key".into(),
+        "test-secret".into(),
+        "--key-file".into(),
+        fixture.key_file.to_string_lossy().into_owned(),
+        "--namespace".into(),
+        "test".into(),
+    ];
+    if continuation {
+        args.extend([
+            "--continuation".into(),
+            "--continuation-key".into(),
+            DEFAULT_CONTINUATION_KEY.into(),
+        ]);
+    }
+    if let Some(expect) = expect {
+        args.extend(["--expect-generation".into(), expect.to_string()]);
+    }
+    args
+}
+
+fn modify_source(fixture: &CliFixture) -> Result<()> {
+    {
+        let mut vfs = Vfs::open_with(&fixture.vfs_root, NodeRole::Full, Some(&fixture.cas))?;
+        vfs.put("new.txt", b"new", "text/plain", Expect::Any)?;
+    }
+    let conn = Connection::open(&fixture.records)?;
+    conn.execute("INSERT INTO records(id, body) VALUES ('new', 'new')", [])?;
+    Ok(())
+}
+
+fn resume_args(fixture: &CliFixture, root: &Path, records: &Path) -> Vec<String> {
+    vec![
+        "resume".to_string(),
+        "--records-db".into(),
+        fixture.records.to_string_lossy().into_owned(),
+        "--continuation-key".into(),
+        DEFAULT_CONTINUATION_KEY.into(),
+        "--endpoint".into(),
+        fixture.fake.endpoint(),
+        "--bucket".into(),
+        fixture.fake.bucket.clone(),
+        "--access-key".into(),
+        "test-access".into(),
+        "--secret-key".into(),
+        "test-secret".into(),
+        "--key-file".into(),
+        fixture.key_file.to_string_lossy().into_owned(),
+        "--vfs-root".into(),
+        root.to_string_lossy().into_owned(),
+        "--cas".into(),
+        fixture
+            .dir
+            .path()
+            .join("restore-cas")
+            .to_string_lossy()
+            .into_owned(),
+        "--records-out".into(),
+        records.to_string_lossy().into_owned(),
+    ]
+}
+
+#[test]
+fn crash_before_pointer_resumes_previous_checkpoint() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let base_args = create_args(&fixture, true, None);
+    let base = cli(
+        &fixture,
+        &base_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let p0 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("base pointer");
+    assert_eq!(p0.cut.kind, "checkpoint-boundary");
+    assert!(!p0.cut.cross_store_atomic);
+    assert!(p0.content_ids.contains(&p0.backup_id));
+    modify_source(&fixture)?;
+    let crash_args = create_args(&fixture, true, None);
+    let crash = cli(
+        &fixture,
+        &crash_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        Some("before-pointer"),
+    )?;
+    assert_eq!(crash.status.code(), Some(86));
+    let after = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    assert_eq!(after.backup_id, p0.backup_id);
+    assert_eq!(after.generation, p0.generation);
+
+    let root = fixture.dir.path().join("restore-before");
+    let records = fixture.dir.path().join("restore-before.sqlite3");
+    let args = resume_args(&fixture, &root, &records);
+    let resumed = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let mut vfs = Vfs::open_with(
+        &root,
+        NodeRole::Full,
+        Some(&fixture.dir.path().join("restore-cas")),
+    )?;
+    assert_eq!(vfs.get("base.txt")?, b"base");
+    assert!(vfs.get("new.txt").is_err());
+    let conn = Connection::open(records)?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))?;
+    assert_eq!(count, 1);
+
+    // The killed worker left a staging directory. A later create reaps it by
+    // PID rather than by a timer or a cron job.
+    let staging = fixture
+        .records
+        .parent()
+        .unwrap()
+        .join(".fpl-backup-staging");
+    assert!(std::fs::read_dir(&staging)?.next().is_some());
+    let clean_args = create_args(&fixture, true, None);
+    let clean = cli(
+        &fixture,
+        &clean_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(std::fs::read_dir(&staging)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn crash_during_pointer_leaves_previous_checkpoint() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let base_args = create_args(&fixture, true, None);
+    let base = cli(
+        &fixture,
+        &base_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let p0 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("base pointer");
+    modify_source(&fixture)?;
+    let crash_args = create_args(&fixture, true, None);
+    let crash = cli(
+        &fixture,
+        &crash_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        Some("during-pointer"),
+    )?;
+    assert_eq!(crash.status.code(), Some(86));
+    let after = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    assert_eq!(after.backup_id, p0.backup_id);
+    assert_eq!(after.generation, p0.generation);
+
+    let root = fixture.dir.path().join("restore-during");
+    let records = fixture.dir.path().join("restore-during.sqlite3");
+    let args = resume_args(&fixture, &root, &records);
+    let resumed = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let mut vfs = Vfs::open_with(
+        &root,
+        NodeRole::Full,
+        Some(&fixture.dir.path().join("restore-cas")),
+    )?;
+    assert_eq!(vfs.get("base.txt")?, b"base");
+    assert!(vfs.get("new.txt").is_err());
+    Ok(())
+}
+
+#[test]
+fn crash_after_pointer_resumes_new_checkpoint() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let base_args = create_args(&fixture, true, None);
+    let base = cli(
+        &fixture,
+        &base_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let p0 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("base pointer");
+    modify_source(&fixture)?;
+    let crash_args = create_args(&fixture, true, None);
+    let crash = cli(
+        &fixture,
+        &crash_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        Some("after-pointer"),
+    )?;
+    assert_eq!(crash.status.code(), Some(86));
+    let p1 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("new pointer");
+    assert_ne!(p1.backup_id, p0.backup_id);
+    assert_eq!(p1.generation, p0.generation + 1);
+    assert_eq!(
+        p1.previous_backup_id.as_deref(),
+        Some(p0.backup_id.as_str())
+    );
+
+    let root = fixture.dir.path().join("restore-after");
+    let records = fixture.dir.path().join("restore-after.sqlite3");
+    let args = resume_args(&fixture, &root, &records);
+    let resumed = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let mut vfs = Vfs::open_with(
+        &root,
+        NodeRole::Full,
+        Some(&fixture.dir.path().join("restore-cas")),
+    )?;
+    assert_eq!(vfs.get("new.txt")?, b"new");
+    let conn = Connection::open(records)?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
+fn stale_worker_is_fenced_by_generation() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let base_args = create_args(&fixture, true, None);
+    let base = cli(
+        &fixture,
+        &base_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let p0 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    modify_source(&fixture)?;
+    let args = create_args(&fixture, true, Some(0));
+    let out = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fenced"));
+    let after = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    assert_eq!(after.backup_id, p0.backup_id);
+    Ok(())
+}
+
+#[test]
+fn same_pointer_commit_is_idempotent() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let args = create_args(&fixture, true, None);
+    let out = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pointer = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    let commit = commit_continuation(
+        &fixture.records,
+        DEFAULT_CONTINUATION_KEY,
+        pointer.clone(),
+        pointer.generation,
+        || Ok(()),
+    )?;
+    assert!(commit.already_committed);
+    assert_eq!(commit.pointer.backup_id, pointer.backup_id);
+    Ok(())
+}
+
+#[test]
+fn missing_content_never_commits_pointer() -> Result<()> {
+    let fixture = fixture()?;
+    fixture.fake.fail_gets();
+    let error = create_checkpoint(&CheckpointOptions {
+        vfs_root: fixture._dir.path().join("source-vfs"),
+        cas: Some(fixture._dir.path().join("source-cas")),
+        records_db: fixture._dir.path().join("records.sqlite3"),
+        s3: fixture.fake.s3(),
+        key: BackupKey::from_bytes(fixture.key),
+        namespace: "test".to_string(),
+        continuation: Some(ContinuationOptions {
+            key: DEFAULT_CONTINUATION_KEY.to_string(),
+            expected_generation: None,
+        }),
+    })
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("verify") || format!("{error:#}").contains("fetch"));
+    assert!(
+        read_continuation(
+            &fixture._dir.path().join("records.sqlite3"),
+            DEFAULT_CONTINUATION_KEY
+        )?
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn adopted_pointer_is_exact_and_never_downgraded() -> Result<()> {
+    let fixture = cli_fixture()?;
+    let args = create_args(&fixture, true, None);
+    let out = cli(
+        &fixture,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let p0 = read_continuation(&fixture.records, DEFAULT_CONTINUATION_KEY)?.expect("pointer");
+    let restored = fixture.dir.path().join("restored-pointers.sqlite3");
+    let first = adopt_continuation(&restored, DEFAULT_CONTINUATION_KEY, p0.clone(), || Ok(()))?;
+    assert!(!first.already_committed);
+    assert_eq!(first.pointer.generation, p0.generation);
+    assert_eq!(
+        read_continuation(&restored, DEFAULT_CONTINUATION_KEY)?.unwrap(),
+        p0
+    );
+
+    let mut p1 = p0.clone();
+    p1.generation += 1;
+    p1.backup_id = "blake3:next".to_string();
+    adopt_continuation(&restored, DEFAULT_CONTINUATION_KEY, p1.clone(), || Ok(()))?;
+    assert_eq!(
+        read_continuation(&restored, DEFAULT_CONTINUATION_KEY)?.unwrap(),
+        p1
+    );
+    let error = adopt_continuation(&restored, DEFAULT_CONTINUATION_KEY, p0, || Ok(())).unwrap_err();
+    assert!(format!("{error:#}").contains("fenced"));
     Ok(())
 }
