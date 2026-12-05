@@ -52,7 +52,10 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{ContentId, Hlc, SyncOpKind, Vfs, VfsError, normalize_path, vfs::now_ms};
+use crate::{
+    AccessContext, ContentId, Hlc, SnapshotAccessRequest, SyncOpKind, Vfs, VfsAuthorizer, VfsError,
+    normalize_path, vfs::now_ms,
+};
 
 /// Attribution for versions that arrived as wholesale state rather than as an
 /// authored op. A snapshot does not say who wrote each path, and inventing an
@@ -467,7 +470,8 @@ impl Vfs {
     /// way to resume. It materialises the answer as one value, which is why a
     /// snapshot that goes through here is bounded by what a single message can
     /// be; [`crate::stream`] is the framed path that does not.
-    pub fn serve_sync(&mut self, request: &SyncRequest) -> Result<SyncResponse, VfsError> {
+    #[cfg(test)]
+    pub(crate) fn serve_sync(&mut self, request: &SyncRequest) -> Result<SyncResponse, VfsError> {
         if request.version != MESSAGE_VERSION {
             return Err(VfsError::Transport(format!(
                 "peer speaks sync wire version {}, this store speaks {MESSAGE_VERSION}",
@@ -482,11 +486,130 @@ impl Vfs {
         self.pack_content(batch, request.content)
     }
 
+    /// The same answer, with the requester's resource decision applied before
+    /// any namespace or content leaves this store.
+    ///
+    /// A sync request names no principal or tenant on the wire; the carrier or
+    /// host supplies that context. The sender authorizes the snapshot and every
+    /// content id it would put in the answer, so a guessed CID in a peer's log
+    /// is refused here rather than becoming a byte the peer can read.
+    pub fn serve_sync_authorized(
+        &mut self,
+        request: &SyncRequest,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<SyncResponse, VfsError> {
+        if request.version != MESSAGE_VERSION {
+            return Err(VfsError::Transport(format!(
+                "peer speaks sync wire version {}, this store speaks {MESSAGE_VERSION}",
+                request.version
+            )));
+        }
+        let batch = if request.state {
+            self.answer_state()?
+        } else {
+            self.answer_sync(&request.cursor, request.limit)?
+        };
+        if let Some(snapshot) = &batch.snapshot {
+            self.authorize_snapshot(
+                &snapshot.session(),
+                &snapshot.watermark,
+                snapshot.entries.len() as u64,
+                context,
+                authorizer,
+            )?;
+        }
+        self.pack_content_authorized(batch, request.content, context, authorizer)
+    }
+
+    /// Authorize one snapshot replacement.
+    ///
+    /// A snapshot is a whole-namespace operation. The decision therefore names
+    /// the namespace/tenant context and the transfer identity, not a single
+    /// path. Revocation is evaluated at the moment of apply; a previous success
+    /// is not a cached grant.
+    pub fn authorize_snapshot(
+        &self,
+        session: &SessionId,
+        watermark: &SyncCursor,
+        entries: u64,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        let decision = authorizer.authorize_snapshot(&SnapshotAccessRequest {
+            context,
+            session: &session.0,
+            watermark,
+            entries,
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(crate::authz::denied(
+                format!("vfs:{}/", context.namespace),
+                decision.reason,
+            ))
+        }
+    }
+
+    /// Attach the bytes a batch names after asking the content authorizer about
+    /// each one.
+    pub(crate) fn pack_content_authorized(
+        &self,
+        batch: SyncBatch,
+        with_content: bool,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<SyncResponse, VfsError> {
+        let SyncBatch {
+            mut ops,
+            snapshot,
+            missing_content: _,
+        } = batch;
+        for op in &mut ops {
+            if let Ok(Some(entry)) = self.file(&op.path) {
+                op.size = Some(entry.size);
+                op.media_type = Some(entry.media_type);
+            }
+        }
+        if !with_content {
+            return Ok(SyncResponse {
+                ops,
+                snapshot,
+                content: Vec::new(),
+            });
+        }
+        let content = {
+            let mut wanted: BTreeSet<&ContentId> = BTreeSet::new();
+            wanted.extend(ops.iter().filter_map(|op| op.content_id.as_ref()));
+            if let Some(snapshot) = &snapshot {
+                wanted.extend(
+                    snapshot
+                        .entries
+                        .iter()
+                        .filter_map(|entry| entry.content_id.as_ref()),
+                );
+            }
+            let mut content = Vec::new();
+            for content_id in wanted {
+                let bytes = self.content_authorized(content_id, context, authorizer)?;
+                content.push(ContentBlob::from_bytes(content_id, &bytes));
+            }
+            content
+        };
+        Ok(SyncResponse {
+            ops,
+            snapshot,
+            content,
+        })
+    }
+
     /// Attach the bytes a batch names, each blob once.
     ///
     /// One blob may serve several paths, and a snapshot names every path it
     /// has: sending the same bytes twice would make the answer grow with
     /// the namespace rather than with the content in it.
+    #[cfg(test)]
     pub(crate) fn pack_content(
         &self,
         batch: SyncBatch,
@@ -528,7 +651,7 @@ impl Vfs {
             for content_id in wanted {
                 // Read by content id, not by path: the path may have moved on since
                 // the op was written, but the blob it names has not.
-                match self.content(content_id) {
+                match self.content_storage(content_id) {
                     Ok(bytes) => content.push(ContentBlob::from_bytes(content_id, &bytes)),
                     Err(_) => continue,
                 }
@@ -546,7 +669,11 @@ impl Vfs {
     ///
     /// A response that carries a snapshot yields a single `Snapshot` outcome
     /// and no per-op outcomes: the state was replaced, not replayed.
-    pub fn apply_sync(&mut self, response: &SyncResponse) -> Result<Vec<ApplyOutcome>, VfsError> {
+    #[cfg(test)]
+    pub(crate) fn apply_sync(
+        &mut self,
+        response: &SyncResponse,
+    ) -> Result<Vec<ApplyOutcome>, VfsError> {
         self.apply_sync_with(response, false)
     }
 
@@ -557,7 +684,7 @@ impl Vfs {
     /// call that accepts it, and it is a separate name because accepting it is
     /// a choice: a store that promised to hold bytes should not quietly hold
     /// names instead.
-    pub fn apply_sync_with(
+    pub(crate) fn apply_sync_with(
         &mut self,
         response: &SyncResponse,
         placeholders: bool,
@@ -584,6 +711,31 @@ impl Vfs {
             outcomes.push(self.apply_remote(op, bytes)?);
         }
         Ok(outcomes)
+    }
+
+    /// Apply a sync response after authorizing any snapshot it carries.
+    ///
+    /// Delta ops are path-scoped writes and already go through the same
+    /// namespace normalization and divergence rules; the snapshot path is the
+    /// one that can replace a whole namespace, so this increment authorizes
+    /// that boundary before anything is decoded or staged.
+    pub fn apply_sync_authorized(
+        &mut self,
+        response: &SyncResponse,
+        placeholders: bool,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<Vec<ApplyOutcome>, VfsError> {
+        if let Some(snapshot) = &response.snapshot {
+            self.authorize_snapshot(
+                &snapshot.session(),
+                &snapshot.watermark,
+                snapshot.entries.len() as u64,
+                context,
+                authorizer,
+            )?;
+        }
+        self.apply_sync_with(response, placeholders)
     }
 
     /// Everything this store has seen, expressed as a cursor.
@@ -1077,7 +1229,7 @@ impl Vfs {
     /// holds ops no peer has acknowledged. Those writes exist nowhere else yet;
     /// dropping them here would be the one failure this module cannot report
     /// after the fact.
-    pub fn apply_snapshot(
+    pub(crate) fn apply_snapshot(
         &mut self,
         snapshot: &Snapshot,
         content: &[ContentBlob],
@@ -1087,6 +1239,25 @@ impl Vfs {
             blobs.insert(blob.id.clone(), blob.decode()?);
         }
         self.apply_snapshot_with(snapshot, &blobs)
+    }
+
+    /// Replace this store's namespace with a peer's after authorizing the
+    /// namespace/tenant boundary.
+    pub fn apply_snapshot_authorized(
+        &mut self,
+        snapshot: &Snapshot,
+        content: &[ContentBlob],
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        self.authorize_snapshot(
+            &snapshot.session(),
+            &snapshot.watermark,
+            snapshot.entries.len() as u64,
+            context,
+            authorizer,
+        )?;
+        self.apply_snapshot(snapshot, content)
     }
 
     fn apply_snapshot_with(
@@ -1117,7 +1288,10 @@ impl Vfs {
     /// yet; dropping them would be the one failure this module cannot report
     /// after the fact. Separated from the writes so a streaming receiver can
     /// refuse on the header, before a single byte of content has crossed.
-    pub fn begin_snapshot(&self, watermark: &SyncCursor) -> Result<SnapshotStaging, VfsError> {
+    pub(crate) fn begin_snapshot(
+        &self,
+        watermark: &SyncCursor,
+    ) -> Result<SnapshotStaging, VfsError> {
         let pending: i64 = self
             .db
             .query_row("SELECT COUNT(*) FROM sync_queue", [], |row| row.get(0))?;
@@ -1176,7 +1350,7 @@ impl SnapshotStaging {
     ///
     /// `content` is `None` when the caller has no bytes for the entry, which is
     /// an error for a file and the normal case for a directory.
-    pub fn stage(
+    pub(crate) fn stage(
         &mut self,
         vfs: &Vfs,
         entry: &SnapshotEntry,
@@ -1223,7 +1397,7 @@ impl SnapshotStaging {
     /// One transaction is the property that survives streaming: a receiver that
     /// staged ten thousand entries and then died has changed nothing it can
     /// half-show, because nothing was committed until every entry had arrived.
-    pub fn commit(self, vfs: &mut Vfs) -> Result<(), VfsError> {
+    pub(crate) fn commit(self, vfs: &mut Vfs) -> Result<(), VfsError> {
         let now = now_ms();
         let tx = vfs.db.transaction()?;
         let keep_files: BTreeSet<&str> = self.files.iter().map(|file| file.path.as_str()).collect();
@@ -1401,6 +1575,9 @@ fn table_paths(tx: &Connection, table: &str) -> Result<Vec<String>, VfsError> {
 /// nothing it moves may exceed a single message. The framed format is
 /// [`crate::stream`], and the two are told apart by [`MESSAGE_VERSION`] rather
 /// than by hoping a peer notices.
+// The ssh carrier already has its remote/role/limit arguments; the context and
+// authorizer are the security boundary added by qfsm inc-1.
+#[allow(clippy::too_many_arguments)]
 pub fn pull_over_ssh(
     vfs: &mut Vfs,
     remote: &str,
@@ -1409,6 +1586,8 @@ pub fn pull_over_ssh(
     remote_role: Option<&str>,
     want_content: bool,
     limit: usize,
+    context: &AccessContext,
+    authorizer: &dyn VfsAuthorizer,
 ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
     let cursor = vfs.sync_cursor()?;
     // A store that holds nothing asks for the state: an empty cursor would
@@ -1483,7 +1662,7 @@ pub fn pull_over_ssh(
         resumed_from: 0,
         attempts: 1,
     };
-    let outcomes = vfs.apply_sync_with(&response, !want_content)?;
+    let outcomes = vfs.apply_sync_authorized(&response, !want_content, context, authorizer)?;
     Ok((outcomes, report))
 }
 
@@ -1946,7 +2125,7 @@ mod tests {
                 let content_id = entry.content_id.as_ref()?;
                 Some(ContentBlob::from_bytes(
                     content_id,
-                    &vfs.content(content_id).unwrap(),
+                    &vfs.content_storage(content_id).unwrap(),
                 ))
             })
             .collect()

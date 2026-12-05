@@ -597,7 +597,7 @@ fn turn_chunk(vfs: &Vfs, turn: &crate::Turn) -> Result<String> {
         out.push('\n');
     }
     for tool in &turn.tools {
-        let bytes = vfs.content(&tool.arguments)?;
+        let bytes = vfs.content_storage(&tool.arguments)?;
         let args = String::from_utf8_lossy(&bytes);
         let args = args.trim();
         let args = if args.len() > 120 {
@@ -613,7 +613,7 @@ fn turn_chunk(vfs: &Vfs, turn: &crate::Turn) -> Result<String> {
         ));
     }
     if let Some(thinking) = &turn.thinking {
-        let bytes = vfs.content(thinking)?;
+        let bytes = vfs.content_storage(thinking)?;
         let text = String::from_utf8_lossy(&bytes);
         // Folded into one line so a turn stays one block: the point of the
         // markdown is that a re-projection of an unchanged session is free.
@@ -660,7 +660,7 @@ fn insert_content(
     field: &str,
 ) -> Result<()> {
     if let Some(id) = id {
-        let text = String::from_utf8_lossy(&vfs.content(id)?).into_owned();
+        let text = String::from_utf8_lossy(&vfs.content_storage(id)?).into_owned();
         if !text.is_empty() {
             line.insert(field.to_owned(), Value::String(text));
         }
@@ -670,7 +670,7 @@ fn insert_content(
 
 /// Tool arguments, as the JSON object operator parses out of a call.
 fn arguments(vfs: &Vfs, tool: &crate::ToolCall, report: &mut ProjectionReport) -> Result<Value> {
-    let bytes = vfs.content(&tool.arguments)?;
+    let bytes = vfs.content_storage(&tool.arguments)?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => Ok(value),
         Err(_) => {
@@ -715,7 +715,7 @@ fn attachments(vfs: &Vfs, turn: &crate::Turn, report: &mut ProjectionReport) -> 
                 .or_default() += 1;
             continue;
         };
-        let bytes = vfs.content(&id)?;
+        let bytes = vfs.content_storage(&id)?;
         if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
             *report
                 .skipped

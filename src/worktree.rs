@@ -386,7 +386,7 @@ pub fn project(
                     Some(current) if *current == content_id => report.unchanged += 1,
                     Some(_) => {
                         if !dry_run {
-                            let bytes = vfs.content(&content_id)?;
+                            let bytes = vfs.content_storage(&content_id)?;
                             vfs.put(&path, &bytes, &override_.media_type, Expect::Any)?;
                         }
                         report.changed += 1;
@@ -394,7 +394,7 @@ pub fn project(
                     }
                     None => {
                         if !dry_run {
-                            let bytes = vfs.content(&content_id)?;
+                            let bytes = vfs.content_storage(&content_id)?;
                             vfs.put(&path, &bytes, &override_.media_type, Expect::Any)?;
                         }
                         report.added += 1;
@@ -1347,7 +1347,7 @@ fn apply_journal(
                     // discard a write nobody asked us to reconcile.
                     None => Expect::Version(0),
                 };
-                let bytes = vfs.content(&content_id)?;
+                let bytes = vfs.content_storage(&content_id)?;
                 vfs.put(&namespace, &bytes, &row.media_type, expect)?;
                 report.upserted += 1;
             }
@@ -1623,7 +1623,7 @@ fn place(vfs: &Vfs, id: &ContentId, target: &Path) -> Result<bool> {
     } else {
         // The root keeps an older per-root object directory, or the object arrived
         // through it; `content` is the one place that knows how to read either.
-        let bytes = vfs.content(id)?;
+        let bytes = vfs.content_storage(id)?;
         fs::write(&temporary, &bytes)?;
         false
     };

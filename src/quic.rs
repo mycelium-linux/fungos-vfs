@@ -39,7 +39,9 @@ use quinn::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 
-use crate::{ApplyOutcome, PullClient, TransferReport, Vfs, VfsError, stream};
+use crate::{
+    AccessContext, ApplyOutcome, PullClient, TransferReport, Vfs, VfsAuthorizer, VfsError, stream,
+};
 
 /// The protocol a client and server must agree on before anything is exchanged.
 ///
@@ -271,10 +273,20 @@ impl SyncServer {
     /// a single writer, so two peers in flight could only be interleaved, not
     /// helped. A caller that means to stay up calls this in a loop — and decides
     /// there whether a failed session is worth reporting, and to whom.
-    pub fn accept_one(&self, vfs: &mut Vfs) -> Result<usize, VfsError> {
+    pub fn accept_one(
+        &self,
+        vfs: &mut Vfs,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<usize, VfsError> {
         let endpoint = &self.endpoint;
         self.runtime.block_on(async {
-            match tokio::time::timeout(SESSION_TIMEOUT, serve_session(endpoint, vfs)).await {
+            match tokio::time::timeout(
+                SESSION_TIMEOUT,
+                serve_session(endpoint, vfs, context, authorizer),
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(_) => Err(transport(
                     "serve session",
@@ -286,7 +298,12 @@ impl SyncServer {
 }
 
 /// Answer every stream one peer opens, until that peer goes away.
-async fn serve_session(endpoint: &quinn::Endpoint, vfs: &mut Vfs) -> Result<usize, VfsError> {
+async fn serve_session(
+    endpoint: &quinn::Endpoint,
+    vfs: &mut Vfs,
+    context: &AccessContext,
+    authorizer: &dyn VfsAuthorizer,
+) -> Result<usize, VfsError> {
     let Some(incoming) = endpoint.accept().await else {
         return Err(transport("accept", "endpoint closed"));
     };
@@ -307,7 +324,15 @@ async fn serve_session(endpoint: &quinn::Endpoint, vfs: &mut Vfs) -> Result<usiz
         // end marker. A stream that dies mid-snapshot leaves the receiver's
         // store untouched — nothing is committed until the end marker — so the
         // answer to a torn stream is a new one, not a repair.
-        stream::serve(vfs, &mut recv, &mut send, stream::MAX_FRAME).await?;
+        stream::serve(
+            vfs,
+            &mut recv,
+            &mut send,
+            stream::MAX_FRAME,
+            context,
+            authorizer,
+        )
+        .await?;
         let _ = send.finish();
         answered += 1;
     }
@@ -433,6 +458,8 @@ pub fn pull_over_quic(
     addr: &str,
     fingerprint: &str,
     limit: usize,
+    context: &AccessContext,
+    authorizer: &dyn VfsAuthorizer,
 ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
     pull(
         vfs,
@@ -441,6 +468,8 @@ pub fn pull_over_quic(
         limit,
         stream::MAX_FRAME,
         MAX_ATTEMPTS,
+        context,
+        authorizer,
     )
 }
 
@@ -450,6 +479,9 @@ pub fn pull_over_quic(
 /// on a fresh connection from the point the receiver reached. Anything else — a
 /// refusal, a store that has nothing to give — is reported once, because trying
 /// again would only fail the same way.
+// The carrier already has its address/limit arguments; the context and
+// authorizer are the security boundary added by qfsm inc-1.
+#[allow(clippy::too_many_arguments)]
 fn pull(
     vfs: &mut Vfs,
     addr: &str,
@@ -457,6 +489,8 @@ fn pull(
     limit: usize,
     max_frame: usize,
     max_attempts: u32,
+    context: &AccessContext,
+    authorizer: &dyn VfsAuthorizer,
 ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
     let target: SocketAddr = addr
         .parse()
@@ -477,7 +511,9 @@ fn pull(
                     .open_bi()
                     .await
                     .map_err(|error| transport("open stream", error))?;
-                let outcomes = client.attempt(vfs, &mut recv, &mut send, max_frame).await?;
+                let outcomes = client
+                    .attempt(vfs, &mut recv, &mut send, max_frame, context, authorizer)
+                    .await?;
                 let _ = send.finish();
                 connection.close(0u32.into(), b"done");
                 endpoint.wait_idle().await;
@@ -509,7 +545,42 @@ fn pull(
 mod tests {
     use super::*;
     use crate::stream::Cut;
-    use crate::{Expect, Hlc, NodeRole, Vfs};
+    use crate::{Expect, Hlc, LocalOwnerAuthorizer, NodeRole, Vfs};
+
+    fn local_access() -> (AccessContext, LocalOwnerAuthorizer) {
+        (AccessContext::local("test"), LocalOwnerAuthorizer)
+    }
+
+    fn pull_over_quic_local(
+        vfs: &mut Vfs,
+        addr: &str,
+        fingerprint: &str,
+        limit: usize,
+    ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
+        let (context, authorizer) = local_access();
+        pull_over_quic(vfs, addr, fingerprint, limit, &context, &authorizer)
+    }
+
+    fn pull_local(
+        vfs: &mut Vfs,
+        addr: &str,
+        fingerprint: &str,
+        limit: usize,
+        max_frame: usize,
+        max_attempts: u32,
+    ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
+        let (context, authorizer) = local_access();
+        pull(
+            vfs,
+            addr,
+            fingerprint,
+            limit,
+            max_frame,
+            max_attempts,
+            &context,
+            &authorizer,
+        )
+    }
     use std::{
         path::Path,
         sync::{Arc, Mutex},
@@ -572,8 +643,9 @@ mod tests {
             let log = Arc::clone(&failures);
             let count = Arc::clone(&served);
             thread::spawn(move || {
+                let (context, authorizer) = local_access();
                 for session in 0..sessions + SPARE_SESSIONS {
-                    if let Err(error) = server.accept_one(&mut vfs) {
+                    if let Err(error) = server.accept_one(&mut vfs, &context, &authorizer) {
                         log.lock().expect("failure log").push(error.to_string());
                     }
                     *count.lock().expect("session count") = session + 1;
@@ -635,7 +707,7 @@ mod tests {
         let peer = Peer::start(SyncServer::bind(LOOPBACK).unwrap(), a, 2);
 
         let (outcomes, report) =
-            pull_over_quic(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
+            pull_over_quic_local(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
         // A peer that holds nothing is handed the state rather than a delta: an
         // empty cursor is a question the op log cannot answer, which is the whole
         // reason a machine can join with a store that has already been written to.
@@ -647,7 +719,7 @@ mod tests {
 
         // The second round trip has nothing left to send.
         let (outcomes, _) =
-            pull_over_quic(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
+            pull_over_quic_local(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
         assert!(outcomes.is_empty(), "{outcomes:?}");
 
         assert!(peer.join().is_empty());
@@ -678,13 +750,13 @@ mod tests {
         // b takes the state, so its cursor is a real reading — a watermark the
         // compaction that follows can leave behind.
         let (outcomes, _) =
-            pull_over_quic(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
+            pull_over_quic_local(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
         assert_eq!(outcomes, vec![ApplyOutcome::Snapshot]);
 
         // The delta b would get starts after the hole and looks complete, so it
         // is told the log cannot reach it and handed the state instead.
         let (outcomes, report) =
-            pull_over_quic(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
+            pull_over_quic_local(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
         assert_eq!(outcomes, vec![ApplyOutcome::Snapshot]);
         assert!(report.session.is_some(), "a snapshot names its session");
         assert_eq!(report.entries, 2);
@@ -713,7 +785,7 @@ mod tests {
         let other = SyncServer::bind(LOOPBACK).unwrap().fingerprint();
         assert_ne!(other, peer.fingerprint);
 
-        let error = pull_over_quic(&mut b, &peer.endpoint(), &other, 100).unwrap_err();
+        let error = pull_over_quic_local(&mut b, &peer.endpoint(), &other, 100).unwrap_err();
         assert!(matches!(error, VfsError::Transport(_)), "{error:?}");
 
         // Refused before any ops: the store still knows nothing about the peer.
@@ -772,10 +844,10 @@ mod tests {
 
         // b learns the seed first, so the compaction can leave it behind.
         let (outcomes, _) =
-            pull_over_quic(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
+            pull_over_quic_local(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
         assert_eq!(outcomes, vec![ApplyOutcome::Snapshot]);
 
-        let (outcomes, report) = pull(
+        let (outcomes, report) = pull_local(
             &mut b,
             &peer.endpoint(),
             &peer.fingerprint,
@@ -845,7 +917,7 @@ mod tests {
         );
 
         let (outcomes, _) =
-            pull_over_quic(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
+            pull_over_quic_local(&mut b, &peer.endpoint(), &peer.fingerprint, 100).unwrap();
         assert_eq!(outcomes, vec![ApplyOutcome::Snapshot]);
         let before = serde_json::to_string(&b.list("").unwrap()).unwrap();
 
@@ -867,7 +939,9 @@ mod tests {
                     .await
                     .map_err(|error| transport("open stream", error))?;
                 let mut cut = Cut::new(recv, FRAME + 3 * FRAME + FRAME / 2);
-                let result = client.attempt(&mut b, &mut cut, &mut send, FRAME).await;
+                let result = client
+                    .attempt_local(&mut b, &mut cut, &mut send, FRAME)
+                    .await;
                 // A cut is not a polite close: dropping the connection is what
                 // makes the sender see a stream that ended without a request to
                 // end it.
@@ -899,7 +973,9 @@ mod tests {
                     .open_bi()
                     .await
                     .map_err(|error| transport("open stream", error))?;
-                let outcomes = client.attempt(&mut b, &mut recv, &mut send, FRAME).await?;
+                let outcomes = client
+                    .attempt_local(&mut b, &mut recv, &mut send, FRAME)
+                    .await?;
                 let _ = send.finish();
                 connection.close(0u32.into(), b"done");
                 endpoint.wait_idle().await;

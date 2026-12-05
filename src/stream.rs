@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    ApplyOutcome, SessionId, SnapshotEntry, SnapshotKind, SnapshotStaging, SyncCursor,
-    SyncResponse, TransferReport, Vfs, VfsError,
+    AccessContext, ApplyOutcome, SessionId, SnapshotEntry, SnapshotKind, SnapshotStaging,
+    SyncCursor, SyncResponse, TransferReport, Vfs, VfsAuthorizer, VfsError,
 };
 
 /// The version of the framed format, as it appears on the wire.
@@ -324,6 +324,8 @@ impl PullClient {
         recv: &mut R,
         send: &mut W,
         max_frame: usize,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
     ) -> Result<Vec<ApplyOutcome>, VfsError>
     where
         R: AsyncRead + Unpin,
@@ -341,7 +343,7 @@ impl PullClient {
             KIND_DELTA => {
                 let response: SyncResponse = serde_json::from_slice(&body)
                     .map_err(|error| transport("decode delta", error))?;
-                let outcomes = vfs.apply_sync(&response)?;
+                let outcomes = vfs.apply_sync_authorized(&response, false, context, authorizer)?;
                 // A delta is not a transfer to resume: there is nothing staged
                 // and nothing to continue.
                 self.session = None;
@@ -354,7 +356,10 @@ impl PullClient {
                     .sum();
                 Ok(outcomes)
             }
-            KIND_SNAPSHOT => self.snapshot(vfs, recv, &body, max_frame).await,
+            KIND_SNAPSHOT => {
+                self.snapshot(vfs, recv, &body, max_frame, context, authorizer)
+                    .await
+            }
             other => Err(transport(
                 "read frame",
                 format!("expected a delta or a snapshot header, got frame kind {other}"),
@@ -368,6 +373,8 @@ impl PullClient {
         recv: &mut R,
         body: &[u8],
         max_frame: usize,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
     ) -> Result<Vec<ApplyOutcome>, VfsError>
     where
         R: AsyncRead + Unpin,
@@ -394,7 +401,15 @@ impl PullClient {
         } else {
             // The refusal is decided here, on the header, before a byte of
             // content has been read: the only moment at which it is still a
-            // refusal rather than a repair.
+            // refusal rather than a repair. The resource decision is part of
+            // that refusal, not a later check after staging.
+            vfs.authorize_snapshot(
+                &header.session,
+                &header.watermark,
+                header.entry_count,
+                context,
+                authorizer,
+            )?;
             self.staging = Some(vfs.begin_snapshot(&header.watermark)?);
             self.session = Some(header.session.clone());
             self.applied = 0;
@@ -460,6 +475,24 @@ impl PullClient {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) async fn attempt_local<R, W>(
+        &mut self,
+        vfs: &mut Vfs,
+        recv: &mut R,
+        send: &mut W,
+        max_frame: usize,
+    ) -> Result<Vec<ApplyOutcome>, VfsError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let context = AccessContext::local("test");
+        let authorizer = crate::LocalOwnerAuthorizer;
+        self.attempt(vfs, recv, send, max_frame, &context, &authorizer)
+            .await
+    }
 }
 
 /// Answer one framed exchange, streaming a snapshot if that is the answer.
@@ -473,6 +506,8 @@ pub async fn serve<R, W>(
     recv: &mut R,
     send: &mut W,
     max_frame: usize,
+    context: &AccessContext,
+    authorizer: &dyn VfsAuthorizer,
 ) -> Result<TransferReport, VfsError>
 where
     R: AsyncRead + Unpin,
@@ -506,7 +541,7 @@ where
     let Some(snapshot) = batch.snapshot else {
         // The delta path, unchanged: the same value the whole-message carrier
         // builds, over the same framing it always had, in one frame.
-        let response = vfs.pack_content(batch, true)?;
+        let response = vfs.pack_content_authorized(batch, true, context, authorizer)?;
         let entries = response.ops.len() as u64;
         let content_bytes: u64 = response
             .content
@@ -528,6 +563,13 @@ where
 
     let session = snapshot.session();
     let entry_count = snapshot.entries.len() as u64;
+    vfs.authorize_snapshot(
+        &session,
+        &snapshot.watermark,
+        entry_count,
+        context,
+        authorizer,
+    )?;
     // Honouring a resume means proving it is still the same transfer, which the
     // digest does: the same watermark over the same entries. Anything else — a
     // store that moved on since the first attempt — starts from zero, because
@@ -551,7 +593,7 @@ where
     let mut content_bytes = 0u64;
     for entry in &snapshot.entries[first_entry as usize..] {
         let content = match &entry.content_id {
-            Some(content_id) => vfs.content(content_id)?,
+            Some(content_id) => vfs.content_authorized(content_id, context, authorizer)?,
             None => Vec::new(),
         };
         content_bytes += content.len() as u64;
@@ -621,6 +663,22 @@ impl<R: AsyncRead + Unpin> AsyncRead for Cut<R> {
             other => other,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_local<R, W>(
+    vfs: &mut Vfs,
+    recv: &mut R,
+    send: &mut W,
+    max_frame: usize,
+) -> Result<TransferReport, VfsError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let context = AccessContext::local("test");
+    let authorizer = crate::LocalOwnerAuthorizer;
+    serve(vfs, recv, send, max_frame, &context, &authorizer).await
 }
 
 #[cfg(test)]
@@ -736,7 +794,7 @@ mod tests {
         let served = async move {
             let mut recv = server_recv;
             let mut send = server_send;
-            let report = serve(sender, &mut recv, &mut send, max_frame).await;
+            let report = serve_local(sender, &mut recv, &mut send, max_frame).await;
             // Closing the writing half is how the peer learns the transfer is
             // over, whether it ended with the last frame or with an error.
             let _ = send.shutdown().await;
@@ -749,12 +807,12 @@ mod tests {
                 Some(budget) => {
                     let mut recv = Cut::new(recv, budget);
                     client
-                        .attempt(receiver, &mut recv, &mut send, max_frame)
+                        .attempt_local(receiver, &mut recv, &mut send, max_frame)
                         .await
                 }
                 None => {
                     client
-                        .attempt(receiver, &mut recv, &mut send, max_frame)
+                        .attempt_local(receiver, &mut recv, &mut send, max_frame)
                         .await
                 }
             }
@@ -1112,7 +1170,7 @@ mod tests {
                 .await
                 .unwrap();
             let (mut server_recv, mut server_send) = tokio::io::split(server_io);
-            serve(&mut a, &mut server_recv, &mut server_send, MAX_FRAME).await
+            serve_local(&mut a, &mut server_recv, &mut server_send, MAX_FRAME).await
         });
         let error = result.unwrap_err();
         assert!(

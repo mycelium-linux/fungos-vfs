@@ -5,6 +5,7 @@
 //! pull-through cache. Distributed transport is deliberately outside this crate.
 
 mod anchor;
+pub mod authz;
 mod bus;
 mod carry;
 mod cid;
@@ -33,6 +34,10 @@ mod vfs;
 mod worktree;
 
 pub use anchor::{Anchor, Comment, CommentBook, CommentOp, Resolution, Stamp, Thread};
+pub use authz::{
+    AccessContext, AccessDecision, AccessTrust, ContentAccessRequest, DenyAllAuthorizer,
+    LocalOwnerAuthorizer, SnapshotAccessRequest, VfsAuthorizer,
+};
 pub use bus::{
     CONTENT_AVAILABLE_KIND, CONTENT_DATA_KIND, CONTENT_ERROR_KIND, CONTENT_FETCH_KIND,
     ContentAvailable, ContentData, ContentError, ContentFetch, MAX_CONTENT_BYTES, MAX_RANGE_BYTES,
