@@ -56,7 +56,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::OptionalExtension;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ContentId, Expect, GitPointer, Hydration, IngestReport, PathClass, PathPolicy, SyncOpKind, Vfs,
@@ -127,6 +127,10 @@ pub struct RecordOptions {
     /// Carry the commit no remote has, as a bundle, so the far side can be a
     /// checkout rather than a directory of files.
     pub carry: bool,
+    /// Marbles task this worker is advancing, when there is one.
+    pub task: Option<String>,
+    /// Theseus/agent session that produced these uncommitted edits.
+    pub session: Option<String>,
 }
 
 impl RecordOptions {
@@ -136,6 +140,8 @@ impl RecordOptions {
             owner: format!("{actor}:{}", std::process::id()),
             lease_ms: DEFAULT_LEASE_MS,
             carry: true,
+            task: None,
+            session: None,
         }
     }
 }
@@ -681,17 +687,43 @@ pub fn checkout(vfs: &mut Vfs, options: &CheckoutOptions) -> Result<CheckoutRepo
     };
 
     let marker = format!("{}/{project}.json", crate::project::PROJECTS_DIR);
-    let bytes = vfs
-        .get(&marker)
-        .with_context(|| format!("no attached project {project:?} here ({marker})"))?;
-    let record: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let namespace = recorded_namespace(&record, &project, &options.name, &options.prefix)?;
+    let marker_bytes = vfs.get(&marker).ok();
+    let fallback_namespace = namespace_for(
+        &options.prefix,
+        Path::new(&project),
+        &options.name,
+        options.name == "main" || options.name == project,
+    );
+    let namespace = match marker_bytes.as_deref() {
+        Some(bytes) => {
+            let record: serde_json::Value = serde_json::from_slice(bytes)?;
+            recorded_namespace(&record, &project, &options.name, &options.prefix)?
+        }
+        None => fallback_namespace.clone(),
+    };
+    let recording = read_recording(vfs, &namespace)?;
+    if marker_bytes.is_none() && recording.is_none() {
+        bail!(
+            "no attached project {project:?} here ({marker}) and no recording sidecar at {}",
+            recording_key(&namespace)
+        );
+    }
 
     let base = match &options.commit {
         Some(commit) => git(path, &["rev-parse", &format!("{commit}^{{commit}}")])?
             .trim()
             .to_string(),
-        None => recorded_head(&record, &namespace)?,
+        None => match marker_bytes.as_deref() {
+            Some(bytes) => {
+                let record: serde_json::Value = serde_json::from_slice(bytes)?;
+                recorded_head(&record, &namespace)?
+            }
+            None => recording
+                .as_ref()
+                .expect("recording exists when marker does not")
+                .base_commit
+                .clone(),
+        },
     };
     // The base may be a commit this machine has never seen: a thread's shallow
     // clone can hold commits no remote has, and a recording carries them as a
@@ -1060,6 +1092,121 @@ fn uncommitted(path: &Path) -> Result<bool> {
 ///
 /// Only paths Git reports as differing from the base commit are read. Everything
 /// else is still the commit's tree and costs nothing to leave alone.
+pub const RECORDING_SCHEMA: &str = "fungos.worktree.recording.v1";
+
+/// The durable sidecar that lets a recording be resumed on another placement.
+///
+/// This is namespace state, not a checkout table: it travels under `git/` with the
+/// carried bundle, so an existing VFS sync carries the worker's task/session,
+/// repository identity, base and head. No second Git store is involved.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorktreeRecording {
+    pub schema: String,
+    pub project: String,
+    pub worker: String,
+    pub namespace: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub base_commit: String,
+    pub head: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub actor: String,
+    pub recorded_at_ms: i64,
+}
+
+/// Where a worker recording's provenance sidecar lives.
+#[must_use]
+pub fn recording_key(namespace: &str) -> String {
+    format!("git/{}/recording.json", namespace.trim_matches('/'))
+}
+
+fn recording_identity(namespace: &str) -> (String, String) {
+    let parts: Vec<&str> = namespace.trim_matches('/').split('/').collect();
+    let Some(index) = parts.iter().position(|part| *part == "worktrees") else {
+        let project = parts.last().copied().unwrap_or("project");
+        return (project.to_string(), "main".to_string());
+    };
+    let project = parts
+        .get(index.saturating_sub(1))
+        .copied()
+        .unwrap_or("project");
+    let worker = parts[index + 1..].join("/");
+    (
+        project.to_string(),
+        if worker.is_empty() {
+            "worker".to_string()
+        } else {
+            worker
+        },
+    )
+}
+
+fn write_recording(
+    vfs: &mut Vfs,
+    known: &WorktreeState,
+    report: &RecordReport,
+    options: &RecordOptions,
+) -> Result<String> {
+    let (project, worker) = recording_identity(&known.prefix);
+    let remote = crate::project::git(&known.path, &["remote", "get-url", "origin"])
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let branch = crate::project::git(&known.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && value != "HEAD");
+    let head = report
+        .base_advanced_to
+        .clone()
+        .unwrap_or_else(|| report.base_commit.clone());
+    let recording = WorktreeRecording {
+        schema: RECORDING_SCHEMA.to_string(),
+        project,
+        worker,
+        namespace: known.prefix.clone(),
+        path: known.path.display().to_string(),
+        remote,
+        branch,
+        base_commit: head.clone(),
+        head,
+        task: options.task.clone(),
+        session: options.session.clone(),
+        actor: vfs.writer().actor.clone(),
+        recorded_at_ms: now_ms(),
+    };
+    let bytes = serde_json::to_vec_pretty(&recording)?;
+    let key = recording_key(&known.prefix);
+    let previous = vfs.worktree().to_string();
+    vfs.set_worktree("");
+    let written = vfs.put(&key, &bytes, "application/json", Expect::Any);
+    vfs.set_worktree(previous);
+    written?;
+    Ok(key)
+}
+
+fn read_recording(vfs: &Vfs, namespace: &str) -> Result<Option<WorktreeRecording>> {
+    let Some(entry) = vfs.file(&recording_key(namespace))? else {
+        return Ok(None);
+    };
+    let bytes = vfs.content(&entry.content_id)?;
+    let recording: WorktreeRecording = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decode recording sidecar for {namespace}"))?;
+    if recording.schema != RECORDING_SCHEMA {
+        bail!(
+            "unsupported worktree recording schema {} for {namespace}",
+            recording.schema
+        );
+    }
+    Ok(Some(recording))
+}
+
 pub fn record(vfs: &mut Vfs, name: &str, options: &RecordOptions) -> Result<RecordReport> {
     let known = state(vfs, name)?
         .ok_or_else(|| anyhow!("no worktree named {name}; materialize it first"))?;
@@ -1136,6 +1283,7 @@ fn record_leased(
             });
         }
     }
+    write_recording(vfs, known, &report, options)?;
     Ok(report)
 }
 
@@ -2189,7 +2337,86 @@ mod tests {
         let recorded = record(&mut vfs, "wt", &RecordOptions::new("agent")).unwrap();
         assert!(recorded.carried.is_none(), "{recorded:#?}");
         let git_entries = vfs.list("git").unwrap();
-        assert!(git_entries.is_empty(), "{git_entries:#?}");
+        assert!(
+            git_entries
+                .iter()
+                .all(|entry| !entry.path.ends_with(".bundle")),
+            "a commit a remote has needs no bundle: {git_entries:#?}"
+        );
+        assert!(
+            git_entries
+                .iter()
+                .any(|entry| entry.path.ends_with("recording.json")),
+            "the recording sidecar still travels: {git_entries:#?}"
+        );
+    }
+
+    #[test]
+    fn a_recording_sidecar_carries_task_session_and_commit_provenance() {
+        let base = scratch("record-sidecar");
+        let (origin, _) = repository(&base, 3);
+        let (thread, wt) = thread_clone(&base, &origin, false);
+        let mut vfs = open_vfs(&base);
+        crate::project::attach(&mut vfs, &thread, Some("thread"), "projects", false).unwrap();
+        materialize(&mut vfs, &thread, "worker-a", &wt, None, "projects").unwrap();
+        write(&wt.join("src/f002.txt"), &body(2, " (uncommitted)"));
+        let mut options = RecordOptions::new("agent");
+        options.task = Some("task-42".into());
+        options.session = Some("session-7".into());
+        let recorded = record(&mut vfs, "worker-a", &options).unwrap();
+        let state = state(&vfs, "worker-a").unwrap().unwrap();
+        let sidecar: WorktreeRecording =
+            serde_json::from_slice(&vfs.get(&recording_key(&state.prefix)).unwrap()).unwrap();
+        assert_eq!(sidecar.schema, RECORDING_SCHEMA);
+        assert_eq!(sidecar.task.as_deref(), Some("task-42"));
+        assert_eq!(sidecar.session.as_deref(), Some("session-7"));
+        assert_eq!(sidecar.project, "thread");
+        assert_eq!(sidecar.worker, "worker-a");
+        assert_eq!(
+            sidecar.head,
+            recorded
+                .base_advanced_to
+                .clone()
+                .unwrap_or(recorded.base_commit)
+        );
+
+        // The project marker is optional for handoff: the sidecar travels under
+        // git/ and names the same base. Remove the marker and checkout into a
+        // fresh worktree at that base.
+        vfs.remove(".fungos/projects/thread.json").unwrap();
+        let target = thread.join("resume");
+        crate::project::git(
+            &thread,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &target.to_string_lossy(),
+                &sidecar.base_commit,
+            ],
+        )
+        .unwrap();
+        let report = checkout(
+            &mut vfs,
+            &CheckoutOptions {
+                name: "worker-a".into(),
+                path: target.clone(),
+                project: Some("thread".to_string()),
+                prefix: "projects".into(),
+                commit: None,
+                force: false,
+                to_base: true,
+                owner: "agent:resume".into(),
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+        )
+        .unwrap();
+        assert!(report.written >= 1, "{report:#?}");
+        assert_eq!(
+            fs::read(target.join("src/f002.txt")).unwrap(),
+            body(2, " (uncommitted)").as_bytes()
+        );
     }
 
     #[test]
