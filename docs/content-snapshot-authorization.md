@@ -23,8 +23,10 @@ The seam is `fungos_vfs::authz`:
 
 ```text
 AccessContext     principal, optional tenant, namespace, local|remote trust
+Operation         List | Read | Write | Delete
 AccessDecision    allowed, effective_role, source, reason
-VfsAuthorizer     authorize_content(request) / authorize_snapshot(request)
+PathAccessRequest operation + path + context
+VfsAuthorizer     authorize_path / authorize_content / authorize_snapshot
 ```
 
 `AccessContext.tenant` is opaque. **9vcg/mycelium owns fleet/tenant identity**;
@@ -50,14 +52,14 @@ The VFS provides two implementations only as boundaries:
 | `Vfs::find_by_content` | path metadata for a CID | Metadata only; **not authorized**; used by the Unibus provider. Next increment. |
 | `Vfs::content_ids` | namespace CID list | Metadata only; local maintenance/backup. Next increment if exposed. |
 | `Vfs::snapshot` | live namespace entries | Metadata only; sender authorization happens in `serve_sync_authorized`/`stream::serve`. |
-| `Vfs::serve_sync_authorized` | ops, snapshot, content to a peer | **Enforced**: snapshot decision + one decision per content id. |
+| `Vfs::serve_sync_authorized` | ops, snapshot, content to a peer | **Enforced**: snapshot decision + `List` for every delta op path + `Read` before content + one content decision per CID. |
 | `Vfs::serve_sync` | unchecked sender answer | **Crate-private/test-only** |
 | `Vfs::apply_snapshot_authorized` | whole-namespace replacement | **Enforced** before decode/stage/commit. |
-| `Vfs::apply_sync_authorized` | snapshot + delta application | **Enforced for snapshots**; delta ops are path writes and remain next-increment work for per-path authorization. |
+| `Vfs::apply_sync_authorized` | snapshot + delta application | **Enforced**: snapshot decision and entry write/delete paths; delta ops require `Write` (upsert/mkdir) or `Delete` (remove/rmdir) before apply. |
 | `Vfs::apply_snapshot`, `apply_sync`, `apply_sync_with` | unchecked application | **Crate-private/test-only** |
 | `Vfs::begin_snapshot`, `SnapshotStaging::stage/commit` | streaming staging | **Crate-private**; reachable through `PullClient`/`stream::serve` with a decision. |
-| `stream::serve` | framed sender | **Requires context + authorizer** |
-| `stream::PullClient::attempt` | framed receiver | **Requires context + authorizer** |
+| `stream::serve` | framed sender | **Requires context + authorizer**; re-checks snapshot before each entry. |
+| `stream::PullClient::attempt` | framed receiver | **Requires context + authorizer**; re-checks snapshot and path writes/deletes immediately before atomic commit. |
 | `quic::SyncServer::accept_one`, `pull_over_quic` | QUIC carrier | **Requires context + authorizer** |
 | `sync::pull_over_ssh` | ssh carrier | **Requires context + authorizer** |
 | `crates/fungos-vfs-unibus::ContentService` | Unibus content fetch/availability | Transport provider; **not per-resource authorized** yet. Next increment. |
@@ -80,36 +82,93 @@ unreachable from outside the crate.
 
 1. **No path, no CID read.** `content_authorized` fails if no live or historical
    path in *this namespace* names the CID. The machine-wide CAS may hold the
-   bytes because another root wrote them; that is not access.
+   bytes because another root wrote them; that is not access. Identical bytes in
+   another tenant are not a grant.
 2. **The authorizer sees the naming paths.** A `vfs:<desktop>/<path>` grant can
    be evaluated against a real path. The VFS does not choose a path or infer a
    grant from the CID.
-3. **Revocation is evaluated at read time.** A previous allowed read is not a
-   cached grant. An old CID after a path grant is revoked is denied on the next
-   call.
-4. **Snapshots are authorized as a namespace/tenant operation.** The decision
-   names the context, session digest, watermark and entry count. A
-   cross-tenant or replayed snapshot is refused before content is decoded,
-   staged or committed.
-5. **Denial is not deletion.** A denied content read or snapshot does not evict
+3. **Metadata is an operation.** A metadata-only delta (`content=false`) still
+   requires `List` on every op path. A path name and content id are facts about
+   a resource and may not leak merely because the bytes were not sent.
+4. **Delta apply is an operation.** Upsert/mkdir requires `Write`; remove/rmdir
+   requires `Delete`. Normalization, duplicate detection and divergence are
+   correctness rules, not authorization.
+5. **Snapshots are authorized as a namespace/tenant operation.** The decision
+   names the context, session digest, watermark and entry count. The VFS also
+   checks `Write` for every entry and `Delete` for every live path the snapshot
+   does not keep. A cross-tenant or replayed snapshot is refused before content
+   is decoded, staged or committed.
+6. **Namespace binding is checked.** `context.namespace` must equal the root's
+   bound namespace (`Vfs::namespace`, set with `set_namespace` or the local
+   root/`FUNGOS_VFS_NAMESPACE` default). A decision for another namespace is
+   denied.
+7. **Receiver identity is checked.** A remote context needs a non-empty
+   principal and tenant and a non-empty namespace. Missing proof is denial, not
+   anonymous access.
+8. **Revocation is evaluated at read/apply/commit time.** A previous allowed
+   read, delta, or snapshot is not a cached grant. A stream re-checks the
+   snapshot decision (and content/entry paths) before the atomic commit; the
+   sender re-checks before each entry.
+9. **Denial is not deletion.** A denied content read or snapshot does not evict
    bytes, remove versions, delete replica receipts, or change the namespace.
-6. **No second authority.** There is no grant table, ACL table, tenant registry
-   or revocation store in `fungos-vfs`.
+10. **No second authority.** There is no grant table, ACL table, tenant
+    registry or revocation store in `fungos-vfs`.
 
 ## Tests
 
-`tests/authz.rs`:
+`tests/authz.rs` (13 tests):
 
-- `a_guessed_content_id_with_no_naming_path_is_denied`
-- `a_path_grant_allows_only_content_named_by_that_path`
-- `revocation_denies_the_old_content_id_immediately`
-- `a_denied_read_preserves_content_and_replica_receipts`
-- `a_sync_sender_does_not_pack_content_after_revocation`
-- `a_cross_tenant_snapshot_is_refused_before_the_namespace_changes`
-- `a_snapshot_replay_after_revocation_is_denied`
+- guessed CID with no naming path is denied
+- path grant allows only content named by that path
+- revocation denies an old CID immediately
+- denied read preserves content and replica receipts
+- sync sender does not pack content after revocation
+- metadata-only delta requires `List`
+- delta apply requires `Write`
+- stale write grant is refused on the next apply
+- identical CID across tenants is not a grant
+- namespace binding and receiver identity are required
+- snapshot write and delete paths are checked individually
+- cross-tenant snapshot is refused before the namespace changes
+- snapshot replay after revocation is denied
+
+`src/stream.rs` (2 additional tests):
+
+- receiver re-check before atomic commit refuses a snapshot revoked mid-stream
+- sender stops sending when the snapshot grant is revoked mid-stream
 
 The existing namespace/sync/QUIC/stream/worktree suites also run against the
 same seam; local CLI paths use `LocalOwnerAuthorizer`.
+
+## Fixed vs deferred
+
+Fixed in this increment:
+
+- CID bytes require a path decision; guessed and cross-tenant identical CIDs are
+  denied.
+- Metadata-only delta responses require `List`.
+- Delta apply requires `Write`/`Delete`.
+- Snapshot apply requires namespace/tenant + per-entry `Write` + per-removed-path
+  `Delete`.
+- Namespace binding and receiver/tenant identity are validated.
+- Revocation is re-checked during streams and immediately before the atomic
+  commit.
+- Unchecked content/apply/serve/staging methods are crate-private or test-only;
+  the SSH/QUIC/framed/local carriers go through the authorized methods.
+
+Still deferred, not claimed as full enforcement:
+
+- `Vfs::get` (path read) is still path-normalized only; the host must authorize
+  the path. This increment protects CID and sync/snapshot boundaries.
+- `find_by_content`/availability metadata and `content_ids` are not
+  per-resource gated.
+- The Unibus content provider (`ContentService`) remains transport-level and
+  needs per-request resource context.
+- Export/ingest and FUSE/NFS views are path-based and not yet per-request
+  authorized.
+- The `fungos-vfs sync` CLI still uses `LocalOwnerAuthorizer` as the local
+  store owner; a tenant-aware host/listener must supply the 9vcg/5b24 decision.
+- Second-node revocation-after-sync proof and the six-node canary are not run.
 
 ## Coordination with 9vcg and 5b24
 

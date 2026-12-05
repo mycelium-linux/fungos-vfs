@@ -463,6 +463,7 @@ impl PullClient {
                     }
                     self.content_bytes = staging.content_bytes();
                     self.entries = staging.entries();
+                    staging.authorize_commit(vfs, context, authorizer)?;
                     staging.commit(vfs)?;
                     return Ok(vec![ApplyOutcome::Snapshot]);
                 }
@@ -488,7 +489,7 @@ impl PullClient {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let context = AccessContext::local("test");
+        let context = AccessContext::local(vfs.namespace());
         let authorizer = crate::LocalOwnerAuthorizer;
         self.attempt(vfs, recv, send, max_frame, &context, &authorizer)
             .await
@@ -541,6 +542,9 @@ where
     let Some(snapshot) = batch.snapshot else {
         // The delta path, unchanged: the same value the whole-message carrier
         // builds, over the same framing it always had, in one frame.
+        for op in &batch.ops {
+            vfs.authorize_path(&op.path, crate::Operation::List, context, authorizer)?;
+        }
         let response = vfs.pack_content_authorized(batch, true, context, authorizer)?;
         let entries = response.ops.len() as u64;
         let content_bytes: u64 = response
@@ -592,6 +596,18 @@ where
     let mut entries = 0u64;
     let mut content_bytes = 0u64;
     for entry in &snapshot.entries[first_entry as usize..] {
+        // A stream can outlive the grant; re-check before each entry rather
+        // than sending the rest of a revoked snapshot.
+        vfs.authorize_snapshot(
+            &session,
+            &snapshot.watermark,
+            entry_count,
+            context,
+            authorizer,
+        )?;
+        if entry.content_id.is_some() {
+            vfs.authorize_path(&entry.path, crate::Operation::Read, context, authorizer)?;
+        }
         let content = match &entry.content_id {
             Some(content_id) => vfs.content_authorized(content_id, context, authorizer)?,
             None => Vec::new(),
@@ -676,7 +692,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let context = AccessContext::local("test");
+    let context = AccessContext::local(vfs.namespace());
     let authorizer = crate::LocalOwnerAuthorizer;
     serve(vfs, recv, send, max_frame, &context, &authorizer).await
 }
@@ -818,6 +834,156 @@ mod tests {
             }
         };
         tokio::join!(served, pulled)
+    }
+
+    struct RevokeSnapshotDuringStream {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::VfsAuthorizer for RevokeSnapshotDuringStream {
+        fn authorize_path(&self, _request: &crate::PathAccessRequest<'_>) -> crate::AccessDecision {
+            crate::AccessDecision::allow("editor", "test-grant")
+        }
+
+        fn authorize_content(
+            &self,
+            _request: &crate::ContentAccessRequest<'_>,
+        ) -> crate::AccessDecision {
+            crate::AccessDecision::allow("viewer", "test-grant")
+        }
+
+        fn authorize_snapshot(
+            &self,
+            _request: &crate::SnapshotAccessRequest<'_>,
+        ) -> crate::AccessDecision {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                crate::AccessDecision::allow("editor", "test-grant")
+            } else {
+                crate::AccessDecision::deny("snapshot grant revoked during stream")
+            }
+        }
+    }
+
+    #[test]
+    fn a_snapshot_revoked_during_the_stream_is_not_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = pair(dir.path());
+        for index in 0..3 {
+            a.put(
+                &format!("notes/{index}.md"),
+                format!("note {index}").as_bytes(),
+                "text/markdown",
+                Expect::Any,
+            )
+            .unwrap();
+        }
+        let context = AccessContext::remote("muse", "tenant-a", b.namespace());
+        let authorizer = RevokeSnapshotDuringStream {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut client = PullClient::new(b.sync_cursor().unwrap(), 100);
+        let (served, (pulled, b)) = runtime().block_on(async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (client_recv, client_send) = tokio::io::split(client_io);
+            let (server_recv, server_send) = tokio::io::split(server_io);
+            let served = async move {
+                let mut recv = server_recv;
+                let mut send = server_send;
+                serve_local(&mut a, &mut recv, &mut send, MAX_FRAME).await
+            };
+            let pulled = async move {
+                let mut recv = client_recv;
+                let mut send = client_send;
+                let result = client
+                    .attempt(
+                        &mut b,
+                        &mut recv,
+                        &mut send,
+                        MAX_FRAME,
+                        &context,
+                        &authorizer,
+                    )
+                    .await;
+                (result, b)
+            };
+            tokio::join!(served, pulled)
+        });
+        assert!(
+            served.is_ok(),
+            "the sender should complete its side: {served:?}"
+        );
+        let error = pulled.unwrap_err();
+        assert!(
+            matches!(error, VfsError::AccessDenied { .. }),
+            "revocation before commit must fail closed: {error:?}"
+        );
+        assert!(
+            b.list("").unwrap().is_empty(),
+            "a revoked snapshot must not replace the namespace"
+        );
+    }
+
+    #[test]
+    fn a_sender_stops_when_the_snapshot_grant_is_revoked_mid_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = pair(dir.path());
+        for index in 0..3 {
+            a.put(
+                &format!("notes/{index}.md"),
+                format!("note {index}").as_bytes(),
+                "text/markdown",
+                Expect::Any,
+            )
+            .unwrap();
+        }
+        let sender_context = AccessContext::local(a.namespace());
+        let receiver_context = AccessContext::local(b.namespace());
+        let sender_authorizer = RevokeSnapshotDuringStream {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let receiver_authorizer = crate::LocalOwnerAuthorizer;
+        let mut client = PullClient::new(b.sync_cursor().unwrap(), 100);
+        let (served, (pulled, b)) = runtime().block_on(async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (client_recv, client_send) = tokio::io::split(client_io);
+            let (server_recv, server_send) = tokio::io::split(server_io);
+            let served = async move {
+                let mut recv = server_recv;
+                let mut send = server_send;
+                serve(
+                    &mut a,
+                    &mut recv,
+                    &mut send,
+                    MAX_FRAME,
+                    &sender_context,
+                    &sender_authorizer,
+                )
+                .await
+            };
+            let pulled = async move {
+                let mut recv = client_recv;
+                let mut send = client_send;
+                let result = client
+                    .attempt(
+                        &mut b,
+                        &mut recv,
+                        &mut send,
+                        MAX_FRAME,
+                        &receiver_context,
+                        &receiver_authorizer,
+                    )
+                    .await;
+                (result, b)
+            };
+            tokio::join!(served, pulled)
+        });
+        assert!(
+            matches!(served, Err(VfsError::AccessDenied { .. })),
+            "the sender must stop after revocation: {served:?}"
+        );
+        assert!(pulled.is_err(), "a torn snapshot is not a successful apply");
+        assert!(b.list("").unwrap().is_empty());
     }
 
     /// Everything about a store that a user could observe, as one string.

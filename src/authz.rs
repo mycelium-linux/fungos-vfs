@@ -24,6 +24,28 @@ pub enum AccessTrust {
     Remote,
 }
 
+/// One resource operation. Metadata-only sync answers are `List`; a content
+/// read is `Read`; a delta or snapshot entry that creates/replaces is `Write`;
+/// a removal is `Delete`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    List,
+    Read,
+    Write,
+    Delete,
+}
+
+impl Operation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Delete => "delete",
+        }
+    }
+}
+
 /// The caller context passed to the authorizer.
 ///
 /// `tenant` is opaque here on purpose: 9vcg/mycelium owns fleet/tenant identity,
@@ -69,6 +91,27 @@ impl AccessContext {
     pub fn is_local(&self) -> bool {
         self.trust == AccessTrust::Local
     }
+
+    /// A remote decision needs a verified receiver identity, a tenant context
+    /// supplied by the authority boundary, and the namespace this store is
+    /// bound to. An empty field is a missing proof, not an anonymous grant.
+    pub fn validate(&self) -> Result<(), VfsError> {
+        if self.principal.trim().is_empty() {
+            return Err(denied("vfs:unknown", "receiver identity is missing"));
+        }
+        if self.namespace.trim().is_empty() {
+            return Err(denied("vfs:unknown", "namespace binding is missing"));
+        }
+        if self.trust == AccessTrust::Remote
+            && self.tenant.as_deref().unwrap_or("").trim().is_empty()
+        {
+            return Err(denied(
+                "vfs:unknown",
+                "tenant context is missing for a remote request",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The result of an authorization decision.
@@ -104,6 +147,15 @@ impl AccessDecision {
     }
 }
 
+/// One path operation request. This is the gate for metadata-only deltas,
+/// delta applies, and snapshot entry writes/deletes.
+#[derive(Clone, Debug)]
+pub struct PathAccessRequest<'a> {
+    pub operation: Operation,
+    pub path: &'a str,
+    pub context: &'a AccessContext,
+}
+
 /// One content-id read request.
 ///
 /// `paths` is every live or historical path in this namespace that names the
@@ -133,6 +185,12 @@ pub struct SnapshotAccessRequest<'a> {
 /// Implementations live at the host/authority boundary. The storage crate only
 /// asks; it never mints a principal, grant, role or revocation.
 pub trait VfsAuthorizer {
+    /// A path-scoped operation. The default is fail-closed so an implementation
+    /// that only knows about CIDs cannot accidentally authorize a delta write.
+    fn authorize_path(&self, _request: &PathAccessRequest<'_>) -> AccessDecision {
+        AccessDecision::deny("path authorization is not implemented by this authorizer")
+    }
+
     fn authorize_content(&self, request: &ContentAccessRequest<'_>) -> AccessDecision;
     fn authorize_snapshot(&self, request: &SnapshotAccessRequest<'_>) -> AccessDecision;
 }
@@ -142,6 +200,10 @@ pub trait VfsAuthorizer {
 pub struct DenyAllAuthorizer;
 
 impl VfsAuthorizer for DenyAllAuthorizer {
+    fn authorize_path(&self, _request: &PathAccessRequest<'_>) -> AccessDecision {
+        AccessDecision::deny("no path authorization was supplied")
+    }
+
     fn authorize_content(&self, _request: &ContentAccessRequest<'_>) -> AccessDecision {
         AccessDecision::deny("no content authorization was supplied")
     }
@@ -160,6 +222,14 @@ impl VfsAuthorizer for DenyAllAuthorizer {
 pub struct LocalOwnerAuthorizer;
 
 impl VfsAuthorizer for LocalOwnerAuthorizer {
+    fn authorize_path(&self, request: &PathAccessRequest<'_>) -> AccessDecision {
+        if request.context.is_local() {
+            AccessDecision::allow("owner", "local-store")
+        } else {
+            AccessDecision::deny("the local owner authorizer cannot grant remote path access")
+        }
+    }
+
     fn authorize_content(&self, request: &ContentAccessRequest<'_>) -> AccessDecision {
         if request.context.is_local() {
             AccessDecision::allow("owner", "local-store")

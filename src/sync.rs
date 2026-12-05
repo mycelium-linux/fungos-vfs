@@ -499,6 +499,7 @@ impl Vfs {
         context: &AccessContext,
         authorizer: &dyn VfsAuthorizer,
     ) -> Result<SyncResponse, VfsError> {
+        self.check_access(context)?;
         if request.version != MESSAGE_VERSION {
             return Err(VfsError::Transport(format!(
                 "peer speaks sync wire version {}, this store speaks {MESSAGE_VERSION}",
@@ -510,6 +511,9 @@ impl Vfs {
         } else {
             self.answer_sync(&request.cursor, request.limit)?
         };
+        for op in &batch.ops {
+            self.authorize_path(&op.path, crate::Operation::List, context, authorizer)?;
+        }
         if let Some(snapshot) = &batch.snapshot {
             self.authorize_snapshot(
                 &snapshot.session(),
@@ -536,6 +540,7 @@ impl Vfs {
         context: &AccessContext,
         authorizer: &dyn VfsAuthorizer,
     ) -> Result<(), VfsError> {
+        self.check_access(context)?;
         let decision = authorizer.authorize_snapshot(&SnapshotAccessRequest {
             context,
             session: &session.0,
@@ -580,9 +585,24 @@ impl Vfs {
             });
         }
         let content = {
+            for op in &ops {
+                if op.content_id.is_some() {
+                    self.authorize_path(&op.path, crate::Operation::Read, context, authorizer)?;
+                }
+            }
             let mut wanted: BTreeSet<&ContentId> = BTreeSet::new();
             wanted.extend(ops.iter().filter_map(|op| op.content_id.as_ref()));
             if let Some(snapshot) = &snapshot {
+                for entry in &snapshot.entries {
+                    if entry.content_id.is_some() {
+                        self.authorize_path(
+                            &entry.path,
+                            crate::Operation::Read,
+                            context,
+                            authorizer,
+                        )?;
+                    }
+                }
                 wanted.extend(
                     snapshot
                         .entries
@@ -726,6 +746,7 @@ impl Vfs {
         context: &AccessContext,
         authorizer: &dyn VfsAuthorizer,
     ) -> Result<Vec<ApplyOutcome>, VfsError> {
+        self.check_access(context)?;
         if let Some(snapshot) = &response.snapshot {
             self.authorize_snapshot(
                 &snapshot.session(),
@@ -734,6 +755,17 @@ impl Vfs {
                 context,
                 authorizer,
             )?;
+            self.authorize_snapshot_paths(snapshot, context, authorizer)?;
+        } else {
+            for op in &response.ops {
+                let operation = match op.kind {
+                    crate::SyncOpKind::Upsert | crate::SyncOpKind::Mkdir => crate::Operation::Write,
+                    crate::SyncOpKind::Remove | crate::SyncOpKind::Rmdir => {
+                        crate::Operation::Delete
+                    }
+                };
+                self.authorize_path(&op.path, operation, context, authorizer)?;
+            }
         }
         self.apply_sync_with(response, placeholders)
     }
@@ -1257,7 +1289,33 @@ impl Vfs {
             context,
             authorizer,
         )?;
+        self.authorize_snapshot_paths(snapshot, context, authorizer)?;
         self.apply_snapshot(snapshot, content)
+    }
+
+    /// Authorize the path operations a snapshot implies.
+    ///
+    /// A snapshot writes every entry it carries and deletes every live path it
+    /// does not. The snapshot-level decision covers the namespace/tenant
+    /// boundary; these checks ensure a role that cannot write (or delete) a
+    /// particular path cannot acquire that ability by wrapping it in a snapshot.
+    pub(crate) fn authorize_snapshot_paths(
+        &self,
+        snapshot: &Snapshot,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        let mut kept = BTreeSet::new();
+        for entry in &snapshot.entries {
+            self.authorize_path(&entry.path, crate::Operation::Write, context, authorizer)?;
+            kept.insert(entry.path.as_str());
+        }
+        for entry in self.list("")? {
+            if !kept.contains(entry.path.as_str()) {
+                self.authorize_path(&entry.path, crate::Operation::Delete, context, authorizer)?;
+            }
+        }
+        Ok(())
     }
 
     fn apply_snapshot_with(
@@ -1389,6 +1447,49 @@ impl SnapshotStaging {
             }
         }
         Ok(())
+    }
+
+    /// Re-check the snapshot decision immediately before the atomic commit.
+    ///
+    /// A stream can outlive the grant that started it. The receiver therefore
+    /// asks again for the namespace decision and every path write/delete the
+    /// staged snapshot implies. A revocation between the header and the last
+    /// entry is caught here, before the namespace transaction.
+    pub(crate) fn authorize_commit(
+        &self,
+        vfs: &Vfs,
+        context: &AccessContext,
+        authorizer: &dyn VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        let mut entries = Vec::with_capacity(self.files.len() + self.directories.len());
+        for file in &self.files {
+            entries.push(SnapshotEntry {
+                path: file.path.clone(),
+                kind: SnapshotKind::File,
+                content_id: Some(file.content_id.clone()),
+                media_type: Some(file.media_type.clone()),
+            });
+        }
+        for path in &self.directories {
+            entries.push(SnapshotEntry {
+                path: path.clone(),
+                kind: SnapshotKind::Directory,
+                content_id: None,
+                media_type: None,
+            });
+        }
+        let snapshot = Snapshot {
+            entries,
+            watermark: self.watermark.clone(),
+        };
+        vfs.authorize_snapshot(
+            &snapshot.session(),
+            &snapshot.watermark,
+            snapshot.entries.len() as u64,
+            context,
+            authorizer,
+        )?;
+        vfs.authorize_snapshot_paths(&snapshot, context, authorizer)
     }
 
     /// Replace the namespace, adopt the watermark, and drop what both make

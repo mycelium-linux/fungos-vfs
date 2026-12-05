@@ -36,7 +36,7 @@ mod worktree;
 pub use anchor::{Anchor, Comment, CommentBook, CommentOp, Resolution, Stamp, Thread};
 pub use authz::{
     AccessContext, AccessDecision, AccessTrust, ContentAccessRequest, DenyAllAuthorizer,
-    LocalOwnerAuthorizer, SnapshotAccessRequest, VfsAuthorizer,
+    LocalOwnerAuthorizer, Operation, PathAccessRequest, SnapshotAccessRequest, VfsAuthorizer,
 };
 pub use bus::{
     CONTENT_AVAILABLE_KIND, CONTENT_DATA_KIND, CONTENT_ERROR_KIND, CONTENT_FETCH_KIND,

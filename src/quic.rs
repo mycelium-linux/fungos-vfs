@@ -547,8 +547,8 @@ mod tests {
     use crate::stream::Cut;
     use crate::{Expect, Hlc, LocalOwnerAuthorizer, NodeRole, Vfs};
 
-    fn local_access() -> (AccessContext, LocalOwnerAuthorizer) {
-        (AccessContext::local("test"), LocalOwnerAuthorizer)
+    fn local_access(vfs: &Vfs) -> (AccessContext, LocalOwnerAuthorizer) {
+        (AccessContext::local(vfs.namespace()), LocalOwnerAuthorizer)
     }
 
     fn pull_over_quic_local(
@@ -557,7 +557,7 @@ mod tests {
         fingerprint: &str,
         limit: usize,
     ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
-        let (context, authorizer) = local_access();
+        let (context, authorizer) = local_access(vfs);
         pull_over_quic(vfs, addr, fingerprint, limit, &context, &authorizer)
     }
 
@@ -569,7 +569,7 @@ mod tests {
         max_frame: usize,
         max_attempts: u32,
     ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
-        let (context, authorizer) = local_access();
+        let (context, authorizer) = local_access(vfs);
         pull(
             vfs,
             addr,
@@ -643,7 +643,7 @@ mod tests {
             let log = Arc::clone(&failures);
             let count = Arc::clone(&served);
             thread::spawn(move || {
-                let (context, authorizer) = local_access();
+                let (context, authorizer) = local_access(&vfs);
                 for session in 0..sessions + SPARE_SESSIONS {
                     if let Err(error) = server.accept_one(&mut vfs, &context, &authorizer) {
                         log.lock().expect("failure log").push(error.to_string());

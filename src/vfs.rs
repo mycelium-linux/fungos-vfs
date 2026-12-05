@@ -596,6 +596,12 @@ pub struct Vfs {
     /// by every store on it. A cursor keyed on origin would let two stores on
     /// one host mask each other's newer ops, so the cursor keys on this.
     store: String,
+    /// The logical namespace this root is bound to for authorization.
+    ///
+    /// A caller-supplied `AccessContext.namespace` must match this value before
+    /// any content or snapshot decision is trusted. It is not a tenant label;
+    /// the host sets it from its resource binding (for example a Desktop id).
+    namespace: String,
     /// The generation this process's file handles are issued under.
     ///
     /// Inodes are deterministic, so a handle memoised by a kernel or NFS client
@@ -633,6 +639,16 @@ impl Vfs {
         };
         let blobs = ContentStore::open(data, layout.legacy_objects())?;
         let db = Connection::open(layout.db_path())?;
+        let namespace = std::env::var("FUNGOS_VFS_NAMESPACE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "default".to_string());
         let vfs = Self {
             root,
             role,
@@ -642,6 +658,7 @@ impl Vfs {
             hlc: Hlc::default(),
             worktree: String::new(),
             store: String::new(),
+            namespace,
             generation: 0,
         };
         let mut vfs = vfs;
@@ -671,6 +688,58 @@ impl Vfs {
 
     pub fn role(&self) -> NodeRole {
         self.role
+    }
+
+    /// The logical namespace this root is bound to for authorization.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Bind this root to a logical namespace. A host that knows the Desktop or
+    /// resource binding should set this explicitly rather than rely on the
+    /// directory name.
+    pub fn set_namespace(&mut self, namespace: impl Into<String>) {
+        self.namespace = namespace.into();
+    }
+
+    pub(crate) fn check_access(&self, context: &crate::AccessContext) -> Result<(), VfsError> {
+        context.validate()?;
+        if context.namespace != self.namespace {
+            return Err(crate::authz::denied(
+                format!("vfs:{}/", context.namespace),
+                format!(
+                    "namespace binding {:?} does not match this store {:?}",
+                    context.namespace, self.namespace
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Authorize one path operation. The VFS owns normalization; it does not
+    /// turn a normalized path, or a divergence outcome, into a grant.
+    pub fn authorize_path(
+        &self,
+        path: &str,
+        operation: crate::Operation,
+        context: &crate::AccessContext,
+        authorizer: &dyn crate::VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        self.check_access(context)?;
+        let path = normalize_path(path)?;
+        let decision = authorizer.authorize_path(&crate::PathAccessRequest {
+            operation,
+            path: &path,
+            context,
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(crate::authz::denied(
+                format!("vfs:{}/{}", context.namespace, path),
+                format!("{} denied: {}", operation.as_str(), decision.reason),
+            ))
+        }
     }
 
     /// The identity stamped on this process's writes.
@@ -1996,6 +2065,7 @@ impl Vfs {
         context: &crate::AccessContext,
         authorizer: &dyn crate::VfsAuthorizer,
     ) -> Result<Vec<u8>, VfsError> {
+        self.check_access(context)?;
         let paths = self.paths_naming_content(content_id)?;
         if paths.is_empty() {
             return Err(crate::authz::denied(
