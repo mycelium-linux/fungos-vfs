@@ -23,11 +23,13 @@ mod projector;
 mod provider;
 mod quic;
 mod replica;
+mod scribe;
 mod session;
 mod store;
 mod stream;
 mod sync;
 mod text;
+mod transcript;
 mod transfer;
 mod vfs;
 mod worktree;
@@ -62,6 +64,13 @@ pub use replica::{
     DiskReplica, Fetched, FetchedRange, Hydrated, Replica, ReplicaConfig, ReplicaSpec, Replicas,
     Replicated, Stored, config_path as replica_config_path,
 };
+pub use scribe::{
+    AudioChunk, Correction, RecordingIndex, RecordingScope, Revision, SCRIBE_SCHEMA, ScribeAppend,
+    Segment, append_audio as append_scribe_audio, append_correction as append_scribe_correction,
+    append_segment as append_scribe_segment, audio_key as scribe_audio_key, delete_recording,
+    load_recording, load_segment, open_recording, recording_key, recording_root,
+    revision_key as scribe_revision_key, search_recording, segment_key as scribe_segment_key,
+};
 pub use session::{
     Role, Session, SessionSummary, ToolCall, Turn, Usage, blob_key as session_blob_key,
     record_key as session_record_key,
@@ -73,6 +82,13 @@ pub use sync::{
     TransferReport, pull_over_ssh, request_pull,
 };
 pub use text::{CharId, Text, TextApplied, TextOp};
+pub use transcript::{
+    ATTACHMENT_SCHEMA, MAX_ATTACHMENTS, TRANSCRIPT_SCHEMA, TranscriptAppend, TranscriptImage,
+    TranscriptIndex, TranscriptParent, TranscriptSession, TranscriptTool, TranscriptTurn, TurnRef,
+    append_turn as append_transcript_turn, attachments_key as transcript_attachments_key,
+    fork_transcript, index_key as transcript_index_key, load_transcript,
+    load_turn as load_transcript_turn, transcript_root, turn_key as transcript_turn_key,
+};
 pub use transfer::{
     ExportReport, GitPointer, IngestReport, SourceMode, export_dir, ingest_dir,
     ingest_dir_with_policy,
