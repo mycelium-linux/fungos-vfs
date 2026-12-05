@@ -155,3 +155,126 @@ ResourceAdvertisement {
   headless profiles.
 Markdown
 git add docs/hardware-resource-model.md && git commit -q -m 'docs: inventory hardware surfaces and propose typed resource handles' && git rev-parse HEAD && git push -q -u origin docs/hardware-resource-model 2>&1 | tail -2; git ls-remote origin refs/heads/docs/hardware-resource-model
+
+---
+
+# Agent-led afternoon recipes
+
+This is a **catalog plan**, not a new registry. A recipe uses one of the two
+formats already in the tree:
+
+| Recipe kind | Existing format | Used when |
+|---|---|---|
+| Sandboxed app | Spore `spore.toml` + `spore.lock` package and `[catalog]`/`[docs]` listing, published through the existing Spore Store | code runs inside Soil with manifest ∩ grant ∩ policy |
+| Host service / device adapter | Mycelium `docs/managed-installs.md` signed `manifest.json` + check/install/verify/uninstall + runbook | code needs a host service, root, a native driver, or an external runtime |
+
+No third format and no parallel registry. The machine-readable recipe record is
+the existing `catalog.record` CID (Store) or the signed managed manifest; the
+human tutorial is `docs/man.md` (Spore) or `runbook.md` (managed install).
+
+## Machine-readable fields (existing fields only)
+
+```text
+id, version, maturity (proven|staged|concept), platforms,
+requires (root/network/credentials/commands), provides,
+capabilities/grants, denied, consent, install, validate, rollback,
+evidence (command + artifact/digest), version_pin
+```
+
+For a Spore these are `[spore]`, `[engine]`, `[catalog]`, `[grants]`,
+`[denied]`, `[docs]`, `[presentation]`, `spore.lock`. For a host service they
+are the managed manifest fields plus `runbook.md`. Do not add a recipe-specific
+service or index; the Store and managed catalogue already carry these.
+
+## First bounded recipe — `files.myc` (VFS), maturity: staged-proven
+
+Chosen because the VFS path is already proven and the installer is in-tree,
+unlike an inference or VM recipe whose host/runtime evidence is less direct.
+
+```text
+id:        dev.fungos.files
+kind:      host service + Spore view (current installer path)
+version:   0.1.0
+pin:       spores/files/tools/install.sh at the repository commit
+requires:  fungos-vfs/soil:vfs@1.0.0; lua; mycelium service catalog; no root
+grants:    soil:vfs (read-only namespace), soil:canvas; no vfs-mut, no transport
+consent:   local owner only; VFS root is the user's workspace; no remote peer
+install:   spores/files/tools/install.sh --vfs <workspace> --bind 127.0.0.1:8803 --no-anycast
+validate:  curl -k https://files.myc/scene.json?w=400&h=300; mycelium services --kind files --json
+cleanup:   tools/install.sh --uninstall (removes unit, route/token, this lease)
+rollback:  install --dry-run first; uninstall leaves the VFS content untouched
+evidence:  Spore tests + files-serve snapshot/scan tests; VFS CLI put/ls/stat/history
+maturity:  view/service proven locally; guest `module.wasm` build not shipped,
+           so this is not a Store package yet
+```
+
+This is deliberately local and read-only. It does not use `--root` (Full Disk
+Access) or public anycast. A website worker can render the Store listing only
+after a guest `module.wasm` and `spore.lock` exist; until then the recipe points
+at the supported installer and says so.
+
+## Concept recipes — not runnable
+
+These are catalog design entries only. They have no tested host package, no
+signed artifact and no acceptance receipt in this audit; do **not** present them
+as installable.
+
+### RTX 3060 Sunshine / Moonlight
+
+```text
+kind: host service (managed install)
+requires: Windows/Linux host, NVIDIA driver + NVENC, Sunshine, Moonlight client,
+          private network/Tailscale; no public port
+capabilities: display capture, HID input injection, video/audio encode/decode
+consent: owner pairing PIN + explicit screen/input consent per session
+validate: Sunshine version/health, pair, 1080p60 stream, input round-trip, stop
+rollback: uninstall Sunshine, restore prior display/input config
+maturity: concept; no tested package or host receipt
+```
+
+### PS5 Remote Play adapter
+
+```text
+kind: host adapter (managed install)
+requires: PSN account/session and console pairing; unofficial protocol review
+capabilities: console discovery, pairing, video/audio, controller input
+consent: owner-owned console only; no credential sharing; no public relay
+validate: pairing, stream, input, disconnect/revoke
+rollback: remove adapter, revoke pairing/credentials
+maturity: concept; protocol/legal/support evidence not established
+```
+
+### VST3 DSP graph
+
+```text
+kind: host service/Spore host (managed install)
+requires: VST3 SDK/host, audio device, ASIO/CoreAudio/ALSA, realtime priority
+capabilities: bounded audio graph, plugin scan/load, parameter/transport control
+consent: per-plugin/path allowlist; no arbitrary filesystem or network
+validate: offline graph render, sample-rate/latency, bypass/restore
+rollback: unload graph, restore prior host config
+maturity: concept; no VST3 host or sandbox receipt
+```
+
+### BLE / sensors
+
+```text
+kind: Spore (`soil:ble@1.2.0`)
+requires: BLE adapter; claimed device; owner link lease
+capabilities: scan/connect/read/write/subscribe; device protocol in Spore
+consent: claim device while it is the only candidate; per-link radio lease
+validate: synthetic simulator tests; real hardware pass still required
+rollback: disconnect/release lease; forget claim
+maturity: contract/simulator proven; real hardware qualification limited
+```
+
+## Owner coordination
+
+- **Website worker**: consume the existing Store listing/`catalog.record` shape;
+  no new recipe API. A concept entry must render with a `concept` badge and an
+  explicit “not runnable until tested” line.
+- **Alpine / S22 Buildroot owners**: not discoverable in current repositories or
+  Marbles. `~/src/s22` is firmware artifacts, not a Buildroot tree. Do not add a
+  cross-build recipe until an owner is named.
+- **Spores/Singularity**: recipe listing and Spore Store are already the
+  integration point; no new scheduler or registry.
