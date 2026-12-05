@@ -54,6 +54,12 @@ Records) is fenced. A same-backup replay is an idempotent no-op. There is no
 outbox in this increment: the continuation pointer is local canonical state,
 not a delivery event. Records' own sync/outbox path is not repurposed or claimed.
 
+The pointer is only as durable as the canonical Records file. This increment
+does not replicate that file to another store. If it lives only on a disposable
+VM disk, losing the disk loses the pointer; canonical Records must be on durable
+storage (or synced by its existing owner) before continuation can resume a
+replacement worker.
+
 ## Crash recovery
 
 - crash before the pointer: previous pointer remains; new objects/manifest are
