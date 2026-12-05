@@ -28,6 +28,7 @@ mod store;
 mod stream;
 mod sync;
 mod text;
+mod transcript;
 mod transfer;
 mod vfs;
 mod worktree;
@@ -73,6 +74,13 @@ pub use sync::{
     TransferReport, pull_over_ssh, request_pull,
 };
 pub use text::{CharId, Text, TextApplied, TextOp};
+pub use transcript::{
+    ATTACHMENT_SCHEMA, MAX_ATTACHMENTS, TRANSCRIPT_SCHEMA, TranscriptAppend, TranscriptImage,
+    TranscriptIndex, TranscriptParent, TranscriptSession, TranscriptTool, TranscriptTurn, TurnRef,
+    append_turn as append_transcript_turn, attachments_key as transcript_attachments_key,
+    fork_transcript, index_key as transcript_index_key, load_transcript,
+    load_turn as load_transcript_turn, transcript_root, turn_key as transcript_turn_key,
+};
 pub use transfer::{
     ExportReport, GitPointer, IngestReport, SourceMode, export_dir, ingest_dir,
     ingest_dir_with_policy,

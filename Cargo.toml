@@ -24,6 +24,7 @@ anyhow = "1"
 # library's job rather than a hand-rolled one.
 base64 = "0.22"
 blake3 = "1"
+sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"] }
 # A `.docx` is a zip of XML parts, and reading one is the first step to treating
