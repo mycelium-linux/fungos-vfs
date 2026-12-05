@@ -844,6 +844,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fungos-vfs-backup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fungos-vfs",
+ "fungos-vfs-r2",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fungos-vfs-fuse"
 version = "0.1.0"
 dependencies = [

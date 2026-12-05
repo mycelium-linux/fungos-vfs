@@ -5,6 +5,7 @@ members = [
     "crates/fungos-vfs-fuse",
     "crates/fungos-vfs-kubo",
     "crates/fungos-vfs-r2",
+    "crates/fungos-vfs-backup",
 ]
 resolver = "2"
 
