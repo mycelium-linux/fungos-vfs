@@ -85,6 +85,19 @@ cargo build --release -p fungos-vfs-fuse --features fuse
 See [`docs/native-fs.md`](docs/native-fs.md). macOS uses macFUSE; Linux uses
 FUSE3.
 
+## Content and snapshot authorization
+
+A content id is a storage address, not a capability. Reads by CID go through
+`Vfs::content_authorized`, which asks a `VfsAuthorizer` about the paths that
+actually name the id; a guessed CID with no naming path is denied. Snapshot
+replacement goes through `apply_snapshot_authorized` or the authorized sync
+carriers, so a cross-tenant or replayed snapshot is refused before it can touch
+the namespace. See [`docs/content-snapshot-authorization.md`](docs/content-snapshot-authorization.md).
+
+This crate does not issue identity, grants or ACL entries. The decision comes
+from the canonical authority boundary; local CLI maintenance uses the explicit
+local-owner context.
+
 ## Sync
 
 Two stores converge by exchanging **ops**, not files. The op log already records

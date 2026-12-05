@@ -158,7 +158,7 @@ pub fn ensure_commit(vfs: &Vfs, namespace: &str, repo: &Path, commit: &str) -> R
     let content_id = entry.content_id;
     let carried_commit = commit.to_owned();
     let bytes = vfs
-        .content(&content_id)
+        .content_storage(&content_id)
         .with_context(|| format!("reading the carried bundle for {carried_commit}"))?;
     let path = scratch_path();
     let fetched = (|| -> Result<()> {

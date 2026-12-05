@@ -8,12 +8,12 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use fungos_vfs::{
-    Anchor, ApplyOutcome, BlockId, CheckoutOptions, CommentFile, ContentId, Doc, DocFile, Docx,
-    Expect, NodeRole, PathPolicy, RecordOptions, ReplicaConfig, ReplicaSpec, SourceMode,
-    SyncServer, Transcript, Vfs, attach_project, checkout, export_dir, import_pi,
-    import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc, materialize,
-    migrate_storage_with_cas, pull_over_quic, pull_over_ssh, record, request_pull, to_markdown,
-    to_operator, worktree_changes, worktrees,
+    AccessContext, Anchor, ApplyOutcome, BlockId, CheckoutOptions, CommentFile, ContentId, Doc,
+    DocFile, Docx, Expect, LocalOwnerAuthorizer, NodeRole, PathPolicy, RecordOptions,
+    ReplicaConfig, ReplicaSpec, SourceMode, SyncServer, Transcript, Vfs, attach_project, checkout,
+    export_dir, import_pi, import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc,
+    materialize, migrate_storage_with_cas, pull_over_quic, pull_over_ssh, record, request_pull,
+    to_markdown, to_operator, worktree_changes, worktrees,
 };
 
 #[derive(Parser)]
@@ -439,6 +439,17 @@ enum Command {
     },
 }
 
+/// The local process already has the store open; this is not a remote grant.
+fn local_access(vfs: &Vfs) -> (AccessContext, LocalOwnerAuthorizer) {
+    let namespace = vfs
+        .root()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("local");
+    (AccessContext::local(namespace), LocalOwnerAuthorizer)
+}
+
 /// Milliseconds since the epoch, as this process reads the clock.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -721,8 +732,9 @@ fn run() -> anyhow::Result<()> {
                     // One failed session is that peer's problem: a wrong
                     // fingerprint or a corrupt request must not stop the ones
                     // that are working.
+                    let (context, authorizer) = local_access(&vfs);
                     loop {
-                        if let Err(error) = server.accept_one(&mut vfs) {
+                        if let Err(error) = server.accept_one(&mut vfs, &context, &authorizer) {
                             eprintln!("sync serve over quic: {error}");
                         }
                     }
@@ -730,7 +742,8 @@ fn run() -> anyhow::Result<()> {
                     let mut input = String::new();
                     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
                     let request: fungos_vfs::SyncRequest = serde_json::from_str(&input)?;
-                    let response = vfs.serve_sync(&request)?;
+                    let (context, authorizer) = local_access(&vfs);
+                    let response = vfs.serve_sync_authorized(&request, &context, &authorizer)?;
                     println!("{}", serde_json::to_string(&response)?);
                 }
             }
@@ -814,12 +827,20 @@ fn run() -> anyhow::Result<()> {
                 }
             }
             "pull" => {
+                let (context, authorizer) = local_access(&vfs);
                 let (outcomes, report) = match quic {
                     Some(endpoint) => {
                         let fingerprint = fingerprint.ok_or_else(|| {
                             anyhow::anyhow!("sync pull --quic needs --fingerprint")
                         })?;
-                        pull_over_quic(&mut vfs, &endpoint, &fingerprint, limit)?
+                        pull_over_quic(
+                            &mut vfs,
+                            &endpoint,
+                            &fingerprint,
+                            limit,
+                            &context,
+                            &authorizer,
+                        )?
                     }
                     None => {
                         let remote =
@@ -834,6 +855,8 @@ fn run() -> anyhow::Result<()> {
                             remote_role.as_deref(),
                             content != "none",
                             limit,
+                            &context,
+                            &authorizer,
                         )?
                     }
                 };
@@ -1124,6 +1147,7 @@ fn run() -> anyhow::Result<()> {
                 let mut already = 0;
                 let mut failed = 0;
                 let mut missing_local = 0;
+                let (context, authorizer) = local_access(&vfs);
                 for id in &ids {
                     if dry_run {
                         outcomes.push(serde_json::json!({
@@ -1132,7 +1156,7 @@ fn run() -> anyhow::Result<()> {
                         }));
                         continue;
                     }
-                    let bytes = match vfs.content(id) {
+                    let bytes = match vfs.content_authorized(id, &context, &authorizer) {
                         Ok(bytes) => bytes,
                         Err(error) => {
                             missing_local += 1;

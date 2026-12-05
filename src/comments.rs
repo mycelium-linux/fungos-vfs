@@ -72,7 +72,7 @@ impl CommentFile {
             if !under_comments(&self.id, &entry.path) {
                 continue;
             }
-            let bytes = vfs.content(&entry.content_id)?;
+            let bytes = vfs.content_storage(&entry.content_id)?;
             let stream: Vec<CommentOp> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("reading {}", entry.path))?;
             if entry.path == comments_key(&self.id, &self.actor) {

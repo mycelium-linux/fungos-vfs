@@ -195,7 +195,7 @@ impl Vfs {
             if !entry.path.ends_with("/session.json") {
                 continue;
             }
-            let bytes = self.content(&entry.content_id)?;
+            let bytes = self.content_storage(&entry.content_id)?;
             let session: Session = match serde_json::from_slice(&bytes) {
                 Ok(session) => session,
                 // A record this build cannot read is named rather than skipped
@@ -223,7 +223,7 @@ impl Vfs {
         let Some(entry) = self.file(&key)? else {
             return Ok(None);
         };
-        let bytes = self.content(&entry.content_id)?;
+        let bytes = self.content_storage(&entry.content_id)?;
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| VfsError::Config(format!("{key}: {error}")))
@@ -233,7 +233,7 @@ impl Vfs {
     pub fn turn_text(&self, turn: &Turn) -> Result<Option<String>, VfsError> {
         match &turn.text {
             Some(id) => Ok(Some(
-                String::from_utf8_lossy(&self.content(id)?).into_owned(),
+                String::from_utf8_lossy(&self.content_storage(id)?).into_owned(),
             )),
             None => Ok(None),
         }

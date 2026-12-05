@@ -91,7 +91,7 @@ pub fn import_incremental(vfs: &mut Vfs, root: &Path, dry_run: bool) -> Result<I
         .to_string();
     let since = vfs
         .file(IMPORT_STATE_KEY)?
-        .and_then(|entry| vfs.content(&entry.content_id).ok())
+        .and_then(|entry| vfs.content_storage(&entry.content_id).ok())
         .and_then(|bytes| serde_json::from_slice::<ImportState>(&bytes).ok())
         .filter(|state| state.store == store)
         .map(|state| state.up_to_ms);
@@ -731,11 +731,12 @@ mod tests {
         let image = &user.extras.as_ref().unwrap()["images"][0];
         assert_eq!(image["mimeType"], "image/png");
         let image_id = ContentId::parse(image["content"].as_str().unwrap()).unwrap();
-        assert_eq!(vfs.content(&image_id).unwrap(), b"hello");
+        assert_eq!(vfs.content_storage(&image_id).unwrap(), b"hello");
 
         let assistant = &session.turns[2];
         assert_eq!(
-            vfs.content(assistant.thinking.as_ref().unwrap()).unwrap(),
+            vfs.content_storage(assistant.thinking.as_ref().unwrap())
+                .unwrap(),
             b"they want a look"
         );
         assert_eq!(assistant.model.as_deref(), Some("fpl/coder"));
@@ -744,13 +745,13 @@ mod tests {
         let tool = assistant.tools.first().unwrap();
         assert_eq!(tool.name, "read");
         assert_eq!(
-            vfs.content(&tool.arguments).unwrap(),
+            vfs.content_storage(&tool.arguments).unwrap(),
             br#"{"path":"README.md"}"#
         );
         // The result arrived on a later line and was attached to the call it
         // answers, along with the failure Pi recorded.
         assert_eq!(
-            vfs.content(tool.result.as_ref().unwrap()).unwrap(),
+            vfs.content_storage(tool.result.as_ref().unwrap()).unwrap(),
             b"boom",
             "the result is filed once, by digest"
         );
@@ -992,7 +993,7 @@ mod tests {
         let first = vfs.put_blob(repeated.as_bytes()).unwrap();
         let second = vfs.put_blob(repeated.as_bytes()).unwrap();
         assert_eq!(first, second);
-        assert_eq!(vfs.content(&first).unwrap(), repeated.as_bytes());
+        assert_eq!(vfs.content_storage(&first).unwrap(), repeated.as_bytes());
         assert!(vfs.file(&blob_key(&first)).unwrap().is_some());
         // Filing is a plain put: a cache root cannot be written, so this is not a
         // cache entry and cannot be collected as one.

@@ -48,6 +48,8 @@ pub enum VfsError {
     SnapshotRefused { pending: usize },
     #[error("node is a pull-through cache; writes are disabled")]
     ReadOnly,
+    #[error("access denied for {resource}: {reason}")]
+    AccessDenied { resource: String, reason: String },
     /// Deployment configuration is missing or unusable. Distinct from
     /// [`Self::Transport`]: nothing was attempted on the wire.
     #[error("configuration error: {0}")]
@@ -594,6 +596,12 @@ pub struct Vfs {
     /// by every store on it. A cursor keyed on origin would let two stores on
     /// one host mask each other's newer ops, so the cursor keys on this.
     store: String,
+    /// The logical namespace this root is bound to for authorization.
+    ///
+    /// A caller-supplied `AccessContext.namespace` must match this value before
+    /// any content or snapshot decision is trusted. It is not a tenant label;
+    /// the host sets it from its resource binding (for example a Desktop id).
+    namespace: String,
     /// The generation this process's file handles are issued under.
     ///
     /// Inodes are deterministic, so a handle memoised by a kernel or NFS client
@@ -631,6 +639,16 @@ impl Vfs {
         };
         let blobs = ContentStore::open(data, layout.legacy_objects())?;
         let db = Connection::open(layout.db_path())?;
+        let namespace = std::env::var("FUNGOS_VFS_NAMESPACE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "default".to_string());
         let vfs = Self {
             root,
             role,
@@ -640,6 +658,7 @@ impl Vfs {
             hlc: Hlc::default(),
             worktree: String::new(),
             store: String::new(),
+            namespace,
             generation: 0,
         };
         let mut vfs = vfs;
@@ -669,6 +688,58 @@ impl Vfs {
 
     pub fn role(&self) -> NodeRole {
         self.role
+    }
+
+    /// The logical namespace this root is bound to for authorization.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Bind this root to a logical namespace. A host that knows the Desktop or
+    /// resource binding should set this explicitly rather than rely on the
+    /// directory name.
+    pub fn set_namespace(&mut self, namespace: impl Into<String>) {
+        self.namespace = namespace.into();
+    }
+
+    pub(crate) fn check_access(&self, context: &crate::AccessContext) -> Result<(), VfsError> {
+        context.validate()?;
+        if context.namespace != self.namespace {
+            return Err(crate::authz::denied(
+                format!("vfs:{}/", context.namespace),
+                format!(
+                    "namespace binding {:?} does not match this store {:?}",
+                    context.namespace, self.namespace
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Authorize one path operation. The VFS owns normalization; it does not
+    /// turn a normalized path, or a divergence outcome, into a grant.
+    pub fn authorize_path(
+        &self,
+        path: &str,
+        operation: crate::Operation,
+        context: &crate::AccessContext,
+        authorizer: &dyn crate::VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        self.check_access(context)?;
+        let path = normalize_path(path)?;
+        let decision = authorizer.authorize_path(&crate::PathAccessRequest {
+            operation,
+            path: &path,
+            context,
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(crate::authz::denied(
+                format!("vfs:{}/{}", context.namespace, path),
+                format!("{} denied: {}", operation.as_str(), decision.reason),
+            ))
+        }
     }
 
     /// The identity stamped on this process's writes.
@@ -1967,8 +2038,61 @@ impl Vfs {
         Ok(self.blobs.get(content_id).is_ok())
     }
 
-    /// Bytes for a content id, independent of any path.
-    pub fn content(&self, content_id: &ContentId) -> Result<Vec<u8>, VfsError> {
+    /// Every live or historical path in this namespace that names a content id.
+    ///
+    /// A content id is not a path. This is the set an authorizer decides about;
+    /// an id named by no path is not readable through this namespace even if the
+    /// machine-wide CAS happens to hold the bytes.
+    pub fn paths_naming_content(&self, content_id: &ContentId) -> Result<Vec<String>, VfsError> {
+        let mut statement = self.db.prepare(
+            "SELECT path FROM files WHERE content_id=?1
+             UNION SELECT path FROM versions WHERE content_id=?1
+             ORDER BY path",
+        )?;
+        let rows = statement.query_map(params![content_id.to_string()], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
+    }
+
+    /// Read bytes for a content id after an authorization decision.
+    ///
+    /// The bytes may exist in the machine-wide CAS for many reasons: another
+    /// root wrote them, a path moved on, or a peer sent them. None of those
+    /// proves this caller may read them. The decision is asked about the paths
+    /// that name the id in *this* namespace, and a missing path is denial.
+    pub fn content_authorized(
+        &self,
+        content_id: &ContentId,
+        context: &crate::AccessContext,
+        authorizer: &dyn crate::VfsAuthorizer,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.check_access(context)?;
+        let paths = self.paths_naming_content(content_id)?;
+        if paths.is_empty() {
+            return Err(crate::authz::denied(
+                content_id.to_string(),
+                "content id is not named by any path in this namespace",
+            ));
+        }
+        let decision = authorizer.authorize_content(&crate::ContentAccessRequest {
+            content_id,
+            paths: &paths,
+            context,
+        });
+        if !decision.allowed {
+            let resource = format!(
+                "vfs:{}/{}",
+                context.namespace,
+                paths.first().map(String::as_str).unwrap_or("")
+            );
+            return Err(crate::authz::denied(resource, decision.reason));
+        }
+        self.content_storage(content_id)
+    }
+
+    /// Storage-primitive read. Deliberately crate-private: external callers must
+    /// use [`Self::content_authorized`]. Local maintenance (replica push, sync
+    /// packing, tests) runs in this crate and uses the local owner context.
+    pub(crate) fn content_storage(&self, content_id: &ContentId) -> Result<Vec<u8>, VfsError> {
         self.blobs.get(content_id)
     }
 
@@ -2798,7 +2922,10 @@ mod tests {
             vfs.get("target/debug/libfoo.rlib").is_err(),
             "there is no path to read it back by"
         );
-        assert!(vfs.content(&first).is_ok(), "the content id is the handle");
+        assert!(
+            vfs.content_storage(&first).is_ok(),
+            "the content id is the handle"
+        );
     }
 
     #[test]
@@ -2814,7 +2941,7 @@ mod tests {
         // is the rule for cache content, so gc leaves it alone.
         assert_eq!(vfs.gc().unwrap(), 0);
         assert!(!object_files(&cas).is_empty(), "gc kept the object");
-        assert!(vfs.content(&id).is_ok());
+        assert!(vfs.content_storage(&id).is_ok());
 
         // Forgetting the entry makes the bytes collectable on the next pass,
         // but only after an independent verified copy exists.
@@ -3647,7 +3774,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(vfs.gc().unwrap(), 0, "a published artifact is not garbage");
-        assert_eq!(vfs.content(&artifact.content_id).unwrap(), b"artifact");
+        assert_eq!(
+            vfs.content_storage(&artifact.content_id).unwrap(),
+            b"artifact"
+        );
         assert_eq!(object_files(&cas).len(), 2);
 
         // With the record gone, the same bytes are collectable: the export is
@@ -3655,7 +3785,7 @@ mod tests {
         vfs.db.execute("DELETE FROM exports", []).unwrap();
         assert_eq!(vfs.gc().unwrap(), 1);
         assert!(matches!(
-            vfs.content(&artifact.content_id),
+            vfs.content_storage(&artifact.content_id),
             Err(VfsError::NotHydrated(_))
         ));
         assert_eq!(vfs.get("notes/a.md").unwrap(), b"# a\n");
