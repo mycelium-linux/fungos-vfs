@@ -11,7 +11,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
@@ -396,16 +396,19 @@ impl FungosFs {
         }
     }
 
-    fn attr(ino: u64, size: u64, is_dir: bool) -> FileAttr {
-        let now = SystemTime::now();
+    fn attr(ino: u64, size: u64, is_dir: bool, mtime_ms: i64) -> FileAttr {
+        // A stable file mtime is not cosmetic: editors compare it between read
+        // and write. Returning `now` on every getattr makes an unchanged file
+        // look modified and makes Neovim prompt before a normal save.
+        let mtime = UNIX_EPOCH + Duration::from_millis(mtime_ms.max(0) as u64);
         FileAttr {
             ino: INodeNo(ino),
             size: if is_dir { 4096 } else { size },
             blocks: size.div_ceil(512),
-            atime: now,
-            mtime: now,
-            ctime: now,
-            crtime: now,
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+            crtime: mtime,
             kind: if is_dir {
                 FileType::Directory
             } else {
@@ -460,6 +463,13 @@ fn ttl() -> Duration {
     Duration::from_secs(1)
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 impl Filesystem for FungosFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let Ok(mut state) = self.state.lock() else {
@@ -480,7 +490,7 @@ impl Filesystem for FungosFs {
             let ino = state.ino_for(&path, false);
             reply.entry(
                 &ttl(),
-                &FungosFs::attr(ino, entry.size, false),
+                &FungosFs::attr(ino, entry.size, false, entry.updated_at_ms),
                 generation_attr(state.generation),
             );
             return;
@@ -492,7 +502,7 @@ impl Filesystem for FungosFs {
         {
             reply.entry(
                 &ttl(),
-                &FungosFs::attr(ino, bytes.len() as u64, false),
+                &FungosFs::attr(ino, bytes.len() as u64, false, now_ms()),
                 generation_attr(state.generation),
             );
             return;
@@ -507,7 +517,7 @@ impl Filesystem for FungosFs {
             let ino = state.ino_for(&path, true);
             reply.entry(
                 &ttl(),
-                &FungosFs::attr(ino, 4096, true),
+                &FungosFs::attr(ino, 4096, true, 0),
                 generation_attr(state.generation),
             );
         } else {
@@ -531,7 +541,7 @@ impl Filesystem for FungosFs {
             return;
         };
         if state.is_dir(ino.0) {
-            reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true));
+            reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true, 0));
             return;
         }
         let size = state
@@ -540,7 +550,18 @@ impl Filesystem for FungosFs {
             .map(|bytes| bytes.len() as u64)
             .or_else(|| state.entry(&path).map(|entry| entry.size));
         match size {
-            Some(size) => reply.attr(&ttl(), &FungosFs::attr(ino.0, size, false)),
+            Some(size) => reply.attr(
+                &ttl(),
+                &FungosFs::attr(
+                    ino.0,
+                    size,
+                    false,
+                    state
+                        .entry(&path)
+                        .map(|entry| entry.updated_at_ms)
+                        .unwrap_or_else(now_ms),
+                ),
+            ),
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -588,7 +609,18 @@ impl Filesystem for FungosFs {
             .map(|bytes| bytes.len() as u64)
             .or_else(|| state.entry(&path).map(|entry| entry.size))
             .unwrap_or(0);
-        reply.attr(&ttl(), &FungosFs::attr(ino.0, size, false));
+        reply.attr(
+            &ttl(),
+            &FungosFs::attr(
+                ino.0,
+                size,
+                false,
+                state
+                    .entry(&path)
+                    .map(|entry| entry.updated_at_ms)
+                    .unwrap_or_else(now_ms),
+            ),
+        );
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
@@ -803,7 +835,7 @@ impl Filesystem for FungosFs {
         state.pending.insert(ino, Vec::new());
         reply.created(
             &ttl(),
-            &FungosFs::attr(ino, 0, false),
+            &FungosFs::attr(ino, 0, false, now_ms()),
             generation_attr(state.generation),
             state.handle(),
             FopenFlags::empty(),
@@ -860,7 +892,7 @@ impl Filesystem for FungosFs {
                 let ino = state.ino_for(&path, true);
                 reply.entry(
                     &ttl(),
-                    &FungosFs::attr(ino, 4096, true),
+                    &FungosFs::attr(ino, 4096, true, 0),
                     generation_attr(state.generation),
                 );
             }
@@ -935,7 +967,7 @@ impl Filesystem for FungosFs {
         let ino = state.ino_for(&path, false);
         reply.entry(
             &ttl(),
-            &FungosFs::attr(ino, 0, false),
+            &FungosFs::attr(ino, 0, false, now_ms()),
             generation_attr(state.generation),
         );
     }
@@ -1145,6 +1177,19 @@ mod tests {
         let mut state = State::new(vfs, None);
         let ino = state.ino_for("doc.md", false);
         (temp, state, ino)
+    }
+
+    #[test]
+    fn unchanged_file_has_a_stable_mtime() {
+        let (_temp, state, ino) = state_with_file(b"stable");
+        let entry = state.entry("doc.md").unwrap();
+        let first = FungosFs::attr(ino, entry.size, false, entry.updated_at_ms);
+        let second = FungosFs::attr(ino, entry.size, false, entry.updated_at_ms);
+        assert_eq!(first.mtime, second.mtime);
+        assert_eq!(
+            first.mtime,
+            UNIX_EPOCH + Duration::from_millis(entry.updated_at_ms as u64)
+        );
     }
 
     #[test]
