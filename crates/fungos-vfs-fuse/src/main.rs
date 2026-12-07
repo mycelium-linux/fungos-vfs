@@ -346,6 +346,22 @@ impl State {
         Ok(bytes[start..end].to_vec())
     }
 
+    /// POSIX rename over an existing file: keep the target path and its
+    /// history, write the source bytes as a new target version, then remove the
+    /// source. Native editors and `os.replace` use this for atomic-save-style
+    /// updates; returning EEXIST here breaks every such save.
+    fn replace_file(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        let source = self
+            .vfs
+            .file(from)?
+            .ok_or_else(|| VfsError::NotFound(from.into()))?;
+        let bytes = self.vfs.get(from)?;
+        self.vfs.put(to, &bytes, &source.media_type, Expect::Any)?;
+        self.vfs.remove(from)?;
+        self.forget(from);
+        Ok(())
+    }
+
     fn write_back(&mut self, ino: u64) -> Result<(), VfsError> {
         let Some(bytes) = self.pending.remove(&ino) else {
             return Ok(());
@@ -1027,6 +1043,13 @@ impl Filesystem for FungosFs {
             }
             return;
         }
+        if state.entry(&to).is_some() {
+            match state.replace_file(&from, &to) {
+                Ok(()) => reply.ok(),
+                Err(error) => reply.error(errno(&error)),
+            }
+            return;
+        }
         match state.vfs.rename(&from, &to) {
             Ok(_) => {
                 state.forget(&from);
@@ -1177,6 +1200,23 @@ mod tests {
         let mut state = State::new(vfs, None);
         let ino = state.ino_for("doc.md", false);
         (temp, state, ino)
+    }
+
+    #[test]
+    fn replacing_an_existing_target_keeps_its_path_and_advances_its_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("target.md", b"old", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.put("source.md", b"new", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        state.replace_file("source.md", "target.md").unwrap();
+        assert_eq!(state.vfs.get("target.md").unwrap(), b"new");
+        assert!(state.vfs.file("source.md").unwrap().is_none());
+        assert_eq!(state.vfs.file("target.md").unwrap().unwrap().version, 2);
     }
 
     #[test]
