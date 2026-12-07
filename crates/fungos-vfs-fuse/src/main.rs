@@ -11,11 +11,13 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
+#[cfg(test)]
+use fungos_vfs::ContentId;
 use fungos_vfs::{Expect, NodeRole, Vfs, VfsError, normalize_path};
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
@@ -331,6 +333,35 @@ impl State {
         }
     }
 
+    /// Bytes for one `read` request, bounded exactly as the kernel asked.
+    ///
+    /// The callback must be correct for partial reads, a size past EOF and a
+    /// zero-length read; returning the whole file for one page is a different
+    /// contract and hides truncation. A placeholder with no hydrator is an
+    /// explicit EIO, never an empty successful read.
+    fn read_at(&mut self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+        let bytes = self.data(ino).map_err(|error| errno(&error))?;
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(size as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    /// POSIX rename over an existing file: keep the target path and its
+    /// history, write the source bytes as a new target version, then remove the
+    /// source. Native editors and `os.replace` use this for atomic-save-style
+    /// updates; returning EEXIST here breaks every such save.
+    fn replace_file(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        let source = self
+            .vfs
+            .file(from)?
+            .ok_or_else(|| VfsError::NotFound(from.into()))?;
+        let bytes = self.vfs.get(from)?;
+        self.vfs.put(to, &bytes, &source.media_type, Expect::Any)?;
+        self.vfs.remove(from)?;
+        self.forget(from);
+        Ok(())
+    }
+
     fn write_back(&mut self, ino: u64) -> Result<(), VfsError> {
         let Some(bytes) = self.pending.remove(&ino) else {
             return Ok(());
@@ -381,16 +412,19 @@ impl FungosFs {
         }
     }
 
-    fn attr(ino: u64, size: u64, is_dir: bool) -> FileAttr {
-        let now = SystemTime::now();
+    fn attr(ino: u64, size: u64, is_dir: bool, mtime_ms: i64) -> FileAttr {
+        // A stable file mtime is not cosmetic: editors compare it between read
+        // and write. Returning `now` on every getattr makes an unchanged file
+        // look modified and makes Neovim prompt before a normal save.
+        let mtime = UNIX_EPOCH + Duration::from_millis(mtime_ms.max(0) as u64);
         FileAttr {
             ino: INodeNo(ino),
             size: if is_dir { 4096 } else { size },
             blocks: size.div_ceil(512),
-            atime: now,
-            mtime: now,
-            ctime: now,
-            crtime: now,
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+            crtime: mtime,
             kind: if is_dir {
                 FileType::Directory
             } else {
@@ -445,6 +479,13 @@ fn ttl() -> Duration {
     Duration::from_secs(1)
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 impl Filesystem for FungosFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let Ok(mut state) = self.state.lock() else {
@@ -465,7 +506,7 @@ impl Filesystem for FungosFs {
             let ino = state.ino_for(&path, false);
             reply.entry(
                 &ttl(),
-                &FungosFs::attr(ino, entry.size, false),
+                &FungosFs::attr(ino, entry.size, false, entry.updated_at_ms),
                 generation_attr(state.generation),
             );
             return;
@@ -477,7 +518,7 @@ impl Filesystem for FungosFs {
         {
             reply.entry(
                 &ttl(),
-                &FungosFs::attr(ino, bytes.len() as u64, false),
+                &FungosFs::attr(ino, bytes.len() as u64, false, now_ms()),
                 generation_attr(state.generation),
             );
             return;
@@ -492,7 +533,7 @@ impl Filesystem for FungosFs {
             let ino = state.ino_for(&path, true);
             reply.entry(
                 &ttl(),
-                &FungosFs::attr(ino, 4096, true),
+                &FungosFs::attr(ino, 4096, true, 0),
                 generation_attr(state.generation),
             );
         } else {
@@ -516,7 +557,7 @@ impl Filesystem for FungosFs {
             return;
         };
         if state.is_dir(ino.0) {
-            reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true));
+            reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true, 0));
             return;
         }
         let size = state
@@ -525,7 +566,18 @@ impl Filesystem for FungosFs {
             .map(|bytes| bytes.len() as u64)
             .or_else(|| state.entry(&path).map(|entry| entry.size));
         match size {
-            Some(size) => reply.attr(&ttl(), &FungosFs::attr(ino.0, size, false)),
+            Some(size) => reply.attr(
+                &ttl(),
+                &FungosFs::attr(
+                    ino.0,
+                    size,
+                    false,
+                    state
+                        .entry(&path)
+                        .map(|entry| entry.updated_at_ms)
+                        .unwrap_or_else(now_ms),
+                ),
+            ),
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -573,7 +625,18 @@ impl Filesystem for FungosFs {
             .map(|bytes| bytes.len() as u64)
             .or_else(|| state.entry(&path).map(|entry| entry.size))
             .unwrap_or(0);
-        reply.attr(&ttl(), &FungosFs::attr(ino.0, size, false));
+        reply.attr(
+            &ttl(),
+            &FungosFs::attr(
+                ino.0,
+                size,
+                false,
+                state
+                    .entry(&path)
+                    .map(|entry| entry.updated_at_ms)
+                    .unwrap_or_else(now_ms),
+            ),
+        );
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
@@ -629,13 +692,9 @@ impl Filesystem for FungosFs {
             reply.error(error);
             return;
         }
-        match state.data(ino.0) {
-            Ok(bytes) => {
-                let start = (offset as usize).min(bytes.len());
-                let end = start.saturating_add(size as usize).min(bytes.len());
-                reply.data(&bytes[start..end]);
-            }
-            Err(error) => reply.error(errno(&error)),
+        match state.read_at(ino.0, offset, size) {
+            Ok(bytes) => reply.data(&bytes),
+            Err(error) => reply.error(error),
         }
     }
 
@@ -792,7 +851,7 @@ impl Filesystem for FungosFs {
         state.pending.insert(ino, Vec::new());
         reply.created(
             &ttl(),
-            &FungosFs::attr(ino, 0, false),
+            &FungosFs::attr(ino, 0, false, now_ms()),
             generation_attr(state.generation),
             state.handle(),
             FopenFlags::empty(),
@@ -849,7 +908,7 @@ impl Filesystem for FungosFs {
                 let ino = state.ino_for(&path, true);
                 reply.entry(
                     &ttl(),
-                    &FungosFs::attr(ino, 4096, true),
+                    &FungosFs::attr(ino, 4096, true, 0),
                     generation_attr(state.generation),
                 );
             }
@@ -924,7 +983,7 @@ impl Filesystem for FungosFs {
         let ino = state.ino_for(&path, false);
         reply.entry(
             &ttl(),
-            &FungosFs::attr(ino, 0, false),
+            &FungosFs::attr(ino, 0, false, now_ms()),
             generation_attr(state.generation),
         );
     }
@@ -981,6 +1040,13 @@ impl Filesystem for FungosFs {
                     }
                 }
                 None => reply.error(Errno::ENOENT),
+            }
+            return;
+        }
+        if state.entry(&to).is_some() {
+            match state.replace_file(&from, &to) {
+                Ok(()) => reply.ok(),
+                Err(error) => reply.error(errno(&error)),
             }
             return;
         }
@@ -1122,5 +1188,77 @@ mod tests {
 
         assert_ne!(first.generation, second.generation);
         assert_eq!(generation_attr(first.generation).0, first.generation);
+    }
+
+    fn state_with_file(bytes: &[u8]) -> (tempfile::TempDir, State, u64) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("doc.md", bytes, "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let ino = state.ino_for("doc.md", false);
+        (temp, state, ino)
+    }
+
+    #[test]
+    fn replacing_an_existing_target_keeps_its_path_and_advances_its_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("target.md", b"old", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.put("source.md", b"new", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        state.replace_file("source.md", "target.md").unwrap();
+        assert_eq!(state.vfs.get("target.md").unwrap(), b"new");
+        assert!(state.vfs.file("source.md").unwrap().is_none());
+        assert_eq!(state.vfs.file("target.md").unwrap().unwrap().version, 2);
+    }
+
+    #[test]
+    fn unchanged_file_has_a_stable_mtime() {
+        let (_temp, state, ino) = state_with_file(b"stable");
+        let entry = state.entry("doc.md").unwrap();
+        let first = FungosFs::attr(ino, entry.size, false, entry.updated_at_ms);
+        let second = FungosFs::attr(ino, entry.size, false, entry.updated_at_ms);
+        assert_eq!(first.mtime, second.mtime);
+        assert_eq!(
+            first.mtime,
+            UNIX_EPOCH + Duration::from_millis(entry.updated_at_ms as u64)
+        );
+    }
+
+    #[test]
+    fn read_returns_the_exact_partial_range_and_eof() {
+        let (_temp, mut state, ino) = state_with_file(b"0123456789");
+        assert_eq!(state.read_at(ino, 0, 10).unwrap(), b"0123456789");
+        assert_eq!(state.read_at(ino, 3, 4).unwrap(), b"3456");
+        assert_eq!(state.read_at(ino, 9, 10).unwrap(), b"9");
+        assert_eq!(state.read_at(ino, 10, 10).unwrap(), b"");
+        assert_eq!(state.read_at(ino, 99, 10).unwrap(), b"");
+        assert_eq!(state.read_at(ino, 2, 0).unwrap(), b"");
+    }
+
+    #[test]
+    fn an_uncached_authorized_placeholder_is_eio_not_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        let content = b"uncached but authorized";
+        vfs.register_placeholder(
+            "cached/doc.md",
+            ContentId::from_bytes(content),
+            content.len() as u64,
+            "text/markdown",
+        )
+        .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let ino = state.ino_for("cached/doc.md", false);
+        assert_eq!(state.read_at(ino, 0, 8), Err(Errno::EIO));
     }
 }
