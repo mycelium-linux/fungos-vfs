@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
-use fungos_vfs::{Expect, NodeRole, Vfs, VfsError, normalize_path};
+use fungos_vfs::{ContentId, Expect, NodeRole, Vfs, VfsError, normalize_path};
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -331,6 +331,19 @@ impl State {
         }
     }
 
+    /// Bytes for one `read` request, bounded exactly as the kernel asked.
+    ///
+    /// The callback must be correct for partial reads, a size past EOF and a
+    /// zero-length read; returning the whole file for one page is a different
+    /// contract and hides truncation. A placeholder with no hydrator is an
+    /// explicit EIO, never an empty successful read.
+    fn read_at(&mut self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+        let bytes = self.data(ino).map_err(|error| errno(&error))?;
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(size as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
     fn write_back(&mut self, ino: u64) -> Result<(), VfsError> {
         let Some(bytes) = self.pending.remove(&ino) else {
             return Ok(());
@@ -629,13 +642,9 @@ impl Filesystem for FungosFs {
             reply.error(error);
             return;
         }
-        match state.data(ino.0) {
-            Ok(bytes) => {
-                let start = (offset as usize).min(bytes.len());
-                let end = start.saturating_add(size as usize).min(bytes.len());
-                reply.data(&bytes[start..end]);
-            }
-            Err(error) => reply.error(errno(&error)),
+        match state.read_at(ino.0, offset, size) {
+            Ok(bytes) => reply.data(&bytes),
+            Err(error) => reply.error(error),
         }
     }
 
@@ -1122,5 +1131,47 @@ mod tests {
 
         assert_ne!(first.generation, second.generation);
         assert_eq!(generation_attr(first.generation).0, first.generation);
+    }
+
+    fn state_with_file(bytes: &[u8]) -> (tempfile::TempDir, State, u64) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("doc.md", bytes, "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let ino = state.ino_for("doc.md", false);
+        (temp, state, ino)
+    }
+
+    #[test]
+    fn read_returns_the_exact_partial_range_and_eof() {
+        let (_temp, mut state, ino) = state_with_file(b"0123456789");
+        assert_eq!(state.read_at(ino, 0, 10).unwrap(), b"0123456789");
+        assert_eq!(state.read_at(ino, 3, 4).unwrap(), b"3456");
+        assert_eq!(state.read_at(ino, 9, 10).unwrap(), b"9");
+        assert_eq!(state.read_at(ino, 10, 10).unwrap(), b"");
+        assert_eq!(state.read_at(ino, 99, 10).unwrap(), b"");
+        assert_eq!(state.read_at(ino, 2, 0).unwrap(), b"");
+    }
+
+    #[test]
+    fn an_uncached_authorized_placeholder_is_eio_not_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        let content = b"uncached but authorized";
+        vfs.register_placeholder(
+            "cached/doc.md",
+            ContentId::from_bytes(content),
+            content.len() as u64,
+            "text/markdown",
+        )
+        .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let ino = state.ino_for("cached/doc.md", false);
+        assert_eq!(state.read_at(ino, 0, 8), Err(Errno::EIO));
     }
 }
