@@ -649,6 +649,10 @@ impl Filesystem for FungosFs {
             return;
         };
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
+            if state.vfs.role() == NodeRole::Cache {
+                reply.error(Errno::EROFS);
+                return;
+            }
             let bytes = state.data(ino.0).unwrap_or_default();
             state.pending.entry(ino.0).or_insert(bytes);
         }
