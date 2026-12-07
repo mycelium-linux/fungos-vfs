@@ -16,7 +16,9 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
-use fungos_vfs::{ContentId, Expect, NodeRole, Vfs, VfsError, normalize_path};
+#[cfg(test)]
+use fungos_vfs::ContentId;
+use fungos_vfs::{Expect, NodeRole, Vfs, VfsError, normalize_path};
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
