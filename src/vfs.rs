@@ -48,6 +48,8 @@ pub enum VfsError {
     SnapshotRefused { pending: usize },
     #[error("node is a pull-through cache; writes are disabled")]
     ReadOnly,
+    #[error("access denied for {resource}: {reason}")]
+    AccessDenied { resource: String, reason: String },
     /// Deployment configuration is missing or unusable. Distinct from
     /// [`Self::Transport`]: nothing was attempted on the wire.
     #[error("configuration error: {0}")]
@@ -594,6 +596,8 @@ pub struct Vfs {
     /// by every store on it. A cursor keyed on origin would let two stores on
     /// one host mask each other's newer ops, so the cursor keys on this.
     store: String,
+    /// The logical namespace this root is bound to for authorization.
+    namespace: String,
     /// The generation this process's file handles are issued under.
     ///
     /// Inodes are deterministic, so a handle memoised by a kernel or NFS client
@@ -631,6 +635,16 @@ impl Vfs {
         };
         let blobs = ContentStore::open(data, layout.legacy_objects())?;
         let db = Connection::open(layout.db_path())?;
+        let namespace = std::env::var("FUNGOS_VFS_NAMESPACE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "default".to_string());
         let vfs = Self {
             root,
             role,
@@ -640,6 +654,7 @@ impl Vfs {
             hlc: Hlc::default(),
             worktree: String::new(),
             store: String::new(),
+            namespace,
             generation: 0,
         };
         let mut vfs = vfs;
@@ -669,6 +684,56 @@ impl Vfs {
 
     pub fn role(&self) -> NodeRole {
         self.role
+    }
+    /// The logical namespace this root is bound to for authorization.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn set_namespace(&mut self, namespace: impl Into<String>) {
+        self.namespace = namespace.into();
+    }
+
+    pub(crate) fn check_access(&self, context: &crate::AccessContext) -> Result<(), VfsError> {
+        context.validate()?;
+        if context.namespace != self.namespace {
+            return Err(crate::authz::denied(
+                format!("vfs:{}/", context.namespace),
+                format!(
+                    "namespace binding {:?} does not match this store {:?}",
+                    context.namespace, self.namespace
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn authorize_path(
+        &self,
+        path: &str,
+        operation: crate::Operation,
+        context: &crate::AccessContext,
+        authorizer: &dyn crate::VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        self.check_access(context)?;
+        let path = if path.is_empty() {
+            String::new()
+        } else {
+            normalize_path(path)?
+        };
+        let decision = authorizer.authorize_path(&crate::PathAccessRequest {
+            operation,
+            path: &path,
+            context,
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(crate::authz::denied(
+                format!("vfs:{}/{}", context.namespace, path),
+                format!("{} denied: {}", operation.as_str(), decision.reason),
+            ))
+        }
     }
 
     /// The identity stamped on this process's writes.
@@ -1969,6 +2034,61 @@ impl Vfs {
 
     /// Bytes for a content id, independent of any path.
     pub fn content(&self, content_id: &ContentId) -> Result<Vec<u8>, VfsError> {
+        self.blobs.get(content_id)
+    }
+    /// Every live or historical path in this namespace that names a content id.
+    pub fn paths_naming_content(&self, content_id: &ContentId) -> Result<Vec<String>, VfsError> {
+        let mut statement = self.db.prepare(
+            "SELECT path FROM files WHERE content_id=?1
+             UNION SELECT path FROM versions WHERE content_id=?1
+             ORDER BY path",
+        )?;
+        let rows = statement.query_map(params![content_id.to_string()], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
+    }
+
+    /// Authorize one content-id read without reading the object. The caller can
+    /// then use the verified local range path without bypassing authority.
+    pub fn authorize_content(
+        &self,
+        content_id: &ContentId,
+        context: &crate::AccessContext,
+        authorizer: &dyn crate::VfsAuthorizer,
+    ) -> Result<(), VfsError> {
+        self.check_access(context)?;
+        let paths = self.paths_naming_content(content_id)?;
+        if paths.is_empty() {
+            return Err(crate::authz::denied(
+                content_id.to_string(),
+                "content id is not named by any path in this namespace",
+            ));
+        }
+        let decision = authorizer.authorize_content(&crate::ContentAccessRequest {
+            content_id,
+            paths: &paths,
+            context,
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(crate::authz::denied(
+                format!(
+                    "vfs:{}/{}",
+                    context.namespace,
+                    paths.first().map(String::as_str).unwrap_or("")
+                ),
+                decision.reason,
+            ))
+        }
+    }
+
+    pub fn content_authorized(
+        &self,
+        content_id: &ContentId,
+        context: &crate::AccessContext,
+        authorizer: &dyn crate::VfsAuthorizer,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.authorize_content(content_id, context, authorizer)?;
         self.blobs.get(content_id)
     }
 

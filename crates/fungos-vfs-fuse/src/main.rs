@@ -17,7 +17,8 @@ use std::{
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
 use fungos_vfs::{
-    ContentId, Expect, FileEntry, Hydrator, NodeRole, ObjectIdentity, Vfs, VfsError, normalize_path,
+    AccessContext, ContentId, DenyAllAuthorizer, Expect, FileEntry, Hydrator, LocalOwnerAuthorizer,
+    NodeRole, ObjectIdentity, Operation, Vfs, VfsAuthorizer, VfsError, normalize_path,
 };
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
@@ -109,6 +110,17 @@ struct Cli {
     /// HOME/XDG_DATA_HOME and makes the pull-through CAS the one that is used.
     #[arg(long)]
     cas: Option<PathBuf>,
+    /// Logical namespace bound to this mount for authorization. Defaults to
+    /// the VFS namespace (FUNGOS_VFS_NAMESPACE or the root name).
+    #[arg(long)]
+    namespace: Option<String>,
+    /// Remote authorization principal. Supplying this selects a remote context;
+    /// without a host authorizer the mount fails closed.
+    #[arg(long)]
+    principal: Option<String>,
+    /// Remote authorization tenant, required with --principal.
+    #[arg(long)]
+    tenant: Option<String>,
     /// Optional Unibus client config used to hydrate cache placeholders.
     #[arg(long)]
     unibus_config: Option<PathBuf>,
@@ -134,6 +146,27 @@ fn run() -> anyhow::Result<()> {
         None => Vfs::open_with_role(&cli.root, cli.role.into()),
     }
     .with_context(|| format!("open VFS at {}", cli.root.display()))?;
+    let namespace = cli
+        .namespace
+        .clone()
+        .unwrap_or_else(|| vfs.namespace().to_string());
+    vfs.set_namespace(namespace.clone());
+    let (auth_context, authorizer): (AccessContext, Arc<dyn VfsAuthorizer + Send + Sync>) =
+        match (cli.principal.as_deref(), cli.tenant.as_deref()) {
+            (Some(principal), Some(tenant)) => (
+                AccessContext::remote(principal, tenant, namespace),
+                // The host/ACL owner must supply the actual evaluator. A remote
+                // mount without one denies instead of falling back to a CID.
+                Arc::new(DenyAllAuthorizer),
+            ),
+            (None, None) => (
+                AccessContext::local(namespace),
+                // Explicit local-owner semantics: the process already owns the
+                // store and mount. This is not a remote grant.
+                Arc::new(LocalOwnerAuthorizer),
+            ),
+            _ => bail!("--principal and --tenant must be supplied together"),
+        };
     // Claim this mount's generation before any handle is issued. Handles from a
     // previous mount carry a different one, so the kernel and NFS clients get
     // `ESTALE` and retry a lookup instead of silently reading another file.
@@ -158,7 +191,7 @@ fn run() -> anyhow::Result<()> {
         bail!("mount point is not a directory: {}", cli.mount.display());
     }
 
-    let fs = FungosFs::new(vfs, hydrator);
+    let fs = FungosFs::new_with_auth(vfs, hydrator, auth_context, authorizer);
     #[allow(unused_mut)]
     let mut options = vec![
         MountOption::RW,
@@ -227,10 +260,24 @@ struct State {
     change_checked: Instant,
     /// Digests already verified for an unchanged CAS object identity.
     verified_objects: HashMap<ContentId, ObjectIdentity>,
+    /// Authorization context is checked before every cached/range/content read.
+    auth_context: AccessContext,
+    authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
 }
 
 impl State {
+    #[cfg(test)]
     fn new(vfs: Vfs, hydrator: Option<Arc<UnibusHydrator>>) -> Self {
+        let context = AccessContext::local(vfs.namespace());
+        Self::new_with_auth(vfs, hydrator, context, Arc::new(LocalOwnerAuthorizer))
+    }
+
+    fn new_with_auth(
+        vfs: Vfs,
+        hydrator: Option<Arc<UnibusHydrator>>,
+        auth_context: AccessContext,
+        authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
+    ) -> Self {
         let generation = vfs.generation();
         let change_cursor = vfs_latest_change_id(&vfs);
         let mut state = Self {
@@ -247,6 +294,8 @@ impl State {
             change_cursor,
             change_checked: Instant::now(),
             verified_objects: HashMap::new(),
+            auth_context,
+            authorizer,
         };
         state.seed_namespace();
         state
@@ -427,6 +476,19 @@ impl State {
     fn entry(&self, path: &str) -> Option<FileEntry> {
         self.vfs.file(path).ok().flatten()
     }
+    fn authorize_content(&self, content_id: &ContentId) -> Result<(), VfsError> {
+        self.vfs
+            .authorize_content(content_id, &self.auth_context, self.authorizer.as_ref())
+    }
+
+    fn authorize_path(&self, path: &str, operation: Operation) -> Result<(), VfsError> {
+        self.vfs.authorize_path(
+            path,
+            operation,
+            &self.auth_context,
+            self.authorizer.as_ref(),
+        )
+    }
 
     /// A local CAS hit is only a hit after the bytes prove they are the CID.
     ///
@@ -434,6 +496,7 @@ impl State {
     /// matches its digest costs no network, while a missing or corrupt copy is a
     /// miss. A corrupt copy is not returned as a successful read.
     fn local_verified(&mut self, content_id: &ContentId) -> Result<Option<Vec<u8>>, VfsError> {
+        self.authorize_content(content_id)?;
         let Some(identity) = self.vfs.content_identity(content_id) else {
             return Ok(None);
         };
@@ -462,6 +525,7 @@ impl State {
         offset: u64,
         size: u32,
     ) -> Result<Option<Vec<u8>>, VfsError> {
+        self.authorize_content(content_id)?;
         let Some(identity) = self.vfs.content_identity(content_id) else {
             return Ok(None);
         };
@@ -685,9 +749,19 @@ struct FungosFs {
 }
 
 impl FungosFs {
-    fn new(vfs: Vfs, hydrator: Option<Arc<UnibusHydrator>>) -> Self {
+    fn new_with_auth(
+        vfs: Vfs,
+        hydrator: Option<Arc<UnibusHydrator>>,
+        auth_context: AccessContext,
+        authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
+    ) -> Self {
         Self {
-            state: Mutex::new(State::new(vfs, hydrator)),
+            state: Mutex::new(State::new_with_auth(
+                vfs,
+                hydrator,
+                auth_context,
+                authorizer,
+            )),
         }
     }
 
@@ -725,6 +799,7 @@ fn errno(error: &VfsError) -> Errno {
         VfsError::NotFound(_) => Errno::ENOENT,
         VfsError::NotHydrated(_) | VfsError::Transport(_) => Errno::EIO,
         VfsError::ReadOnly => Errno::EROFS,
+        VfsError::AccessDenied { .. } => Errno::EACCES,
         VfsError::InvalidPath(_) => Errno::EINVAL,
         VfsError::Config(_) => Errno::EINVAL,
         // No content store to resolve is the same class as missing
@@ -781,6 +856,10 @@ impl Filesystem for FungosFs {
             return;
         }
         let path = join_path(&parent_path, &name);
+        if let Err(error) = state.authorize_path(&path, Operation::Read) {
+            reply.error(errno(&error));
+            return;
+        }
         if let Some(entry) = state.entry(&path) {
             let ino = state.ino_for(&path, false);
             reply.entry(
@@ -835,6 +914,10 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Err(error) = state.authorize_path(&path, Operation::Read) {
+            reply.error(errno(&error));
+            return;
+        }
         if state.is_dir(ino.0) {
             reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true, 0));
             return;
@@ -927,6 +1010,15 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        let operation = if flags.0 & libc::O_ACCMODE == libc::O_RDONLY {
+            Operation::Read
+        } else {
+            Operation::Write
+        };
+        if let Err(error) = state.authorize_path(&path, operation) {
+            reply.error(errno(&error));
+            return;
+        }
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
             if state.vfs.role() == NodeRole::Cache {
                 reply.error(Errno::EROFS);
@@ -1103,6 +1195,10 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Err(error) = state.authorize_path(&path, Operation::List) {
+            reply.error(errno(&error));
+            return;
+        }
         let parent_ino = parent_path(&path)
             .map(|parent| state.ino_for(&parent, true))
             .unwrap_or(ROOT);
@@ -1150,6 +1246,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         // Buffer the new file instead of writing an empty version now. `release`
         // flushes once, so a file that is created and written lands as a single
         // version instead of an empty v1 followed by the real v2.
@@ -1181,6 +1281,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Delete) {
+            reply.error(errno(&error));
+            return;
+        }
         // A file that exists only in the write buffer — created but not yet
         // released — has no namespace entry to remove; dropping the buffer is the
         // whole deletion. Falling through to `remove` reported ENOENT for a file
@@ -1216,6 +1320,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         match state.vfs.mkdir(&path) {
             Ok(()) => {
                 let ino = state.ino_for(&path, true);
@@ -1239,6 +1347,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Delete) {
+            reply.error(errno(&error));
+            return;
+        }
         match state.vfs.rmdir(&path) {
             Ok(()) => {
                 state.forget(&path);
@@ -1273,6 +1385,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         if state.entry(&path).is_some() || state.vfs.is_directory(&path).unwrap_or(false) {
             reply.error(Errno::EEXIST);
             return;
@@ -1323,6 +1439,14 @@ impl Filesystem for FungosFs {
         };
         let from = join_path(&parent_path, &name.to_string_lossy());
         let to = join_path(&new_parent_path, &newname.to_string_lossy());
+        if let Err(error) = state.authorize_path(&from, Operation::Delete) {
+            reply.error(errno(&error));
+            return;
+        }
+        if let Err(error) = state.authorize_path(&to, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         // `Vfs::rename` moves one namespace entry, so directories are not
         // renamable yet; say so instead of failing as if the source vanished.
         if state.vfs.is_directory(&from).unwrap_or(false) {
@@ -1505,6 +1629,73 @@ mod tests {
         assert_eq!(generation_attr(first.generation).0, first.generation);
     }
 
+    #[derive(Clone)]
+    struct TestAuthorizer {
+        allow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tenant: String,
+    }
+
+    impl TestAuthorizer {
+        fn allowing(tenant: &str) -> Self {
+            Self {
+                allow: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                tenant: tenant.to_string(),
+            }
+        }
+    }
+
+    impl VfsAuthorizer for TestAuthorizer {
+        fn authorize_path(
+            &self,
+            request: &fungos_vfs::PathAccessRequest<'_>,
+        ) -> fungos_vfs::AccessDecision {
+            if self.allow.load(std::sync::atomic::Ordering::SeqCst)
+                && request.context.tenant.as_deref() == Some(self.tenant.as_str())
+            {
+                fungos_vfs::AccessDecision::allow("reader", "test")
+            } else {
+                fungos_vfs::AccessDecision::deny("test authority denied")
+            }
+        }
+
+        fn authorize_content(
+            &self,
+            request: &fungos_vfs::ContentAccessRequest<'_>,
+        ) -> fungos_vfs::AccessDecision {
+            if self.allow.load(std::sync::atomic::Ordering::SeqCst)
+                && request.context.tenant.as_deref() == Some(self.tenant.as_str())
+            {
+                fungos_vfs::AccessDecision::allow("reader", "test")
+            } else {
+                fungos_vfs::AccessDecision::deny("test authority denied")
+            }
+        }
+
+        fn authorize_snapshot(
+            &self,
+            _request: &fungos_vfs::SnapshotAccessRequest<'_>,
+        ) -> fungos_vfs::AccessDecision {
+            fungos_vfs::AccessDecision::deny("snapshot not used by this test")
+        }
+    }
+
+    fn state_with_auth(
+        bytes: &[u8],
+        tenant: &str,
+        authorizer: TestAuthorizer,
+    ) -> (tempfile::TempDir, State, u64, AccessContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("doc.md", bytes, "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let context = AccessContext::remote("alice", tenant, vfs.namespace());
+        let state = State::new_with_auth(vfs, None, context.clone(), Arc::new(authorizer));
+        let ino = state.inodes.get("doc.md").copied().unwrap();
+        (temp, state, ino, context)
+    }
+
     fn state_with_file(bytes: &[u8]) -> (tempfile::TempDir, State, u64) {
         let temp = tempfile::tempdir().unwrap();
         let mut vfs =
@@ -1626,6 +1817,59 @@ mod tests {
             state.direct_children("dir"),
             vec![("a".to_string(), false), ("b".to_string(), false)]
         );
+    }
+
+    #[test]
+    fn cached_open_handle_is_denied_immediately_after_revocation() {
+        let auth = TestAuthorizer::allowing("tenant-a");
+        let (_temp, mut state, ino, _context) =
+            state_with_auth(b"cached bytes", "tenant-a", auth.clone());
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert_eq!(state.pinned_read(&pinned, 0, 6).unwrap(), b"cached");
+        auth.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(state.pinned_read(&pinned, 0, 6), Err(Errno::EACCES));
+        assert!(
+            state
+                .local_verified(&ContentId::from_bytes(b"cached bytes"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn guessed_cid_and_tenant_mismatch_are_denied_before_cache() {
+        let auth = TestAuthorizer::allowing("tenant-a");
+        let (_temp, state, _ino, _context) =
+            state_with_auth(b"named bytes", "tenant-a", auth.clone());
+        let guessed = ContentId::from_bytes(b"not named in this namespace");
+        assert!(matches!(
+            state.authorize_content(&guessed),
+            Err(VfsError::AccessDenied { .. })
+        ));
+
+        let mismatch = TestAuthorizer::allowing("tenant-a");
+        let (_temp2, state2, _ino2, _context2) =
+            state_with_auth(b"tenant bytes", "tenant-b", mismatch);
+        assert!(matches!(
+            state2.authorize_content(&ContentId::from_bytes(b"tenant bytes")),
+            Err(VfsError::AccessDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn offline_or_missing_authority_is_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("doc.md", b"offline bytes", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let context = AccessContext::remote("alice", "tenant-a", vfs.namespace());
+        let mut state = State::new_with_auth(vfs, None, context, Arc::new(DenyAllAuthorizer));
+        let ino = state.inodes.get("doc.md").copied().unwrap();
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert_eq!(state.pinned_read(&pinned, 0, 1), Err(Errno::EACCES));
     }
 
     #[test]
