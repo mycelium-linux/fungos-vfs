@@ -285,6 +285,12 @@ enum Command {
         /// Forget, rather than only report, what `worktree prune` finds safe.
         #[arg(long)]
         apply: bool,
+        /// Marbles task this worker is advancing, for the durable recording sidecar.
+        #[arg(long)]
+        task: Option<String>,
+        /// Theseus/agent session that produced the uncommitted edits.
+        #[arg(long)]
+        session: Option<String>,
     },
     /// The build cache: content this root may forget.
     Cache {
@@ -909,6 +915,8 @@ fn run() -> anyhow::Result<()> {
             apply,
             no_carry,
             stay,
+            task,
+            session,
         } => match mode.as_str() {
             "materialize" => {
                 let project = project
@@ -933,6 +941,8 @@ fn run() -> anyhow::Result<()> {
                         owner,
                         lease_ms,
                         carry: !no_carry,
+                        task,
+                        session,
                     },
                 )?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
