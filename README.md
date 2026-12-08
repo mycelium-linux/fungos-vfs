@@ -332,7 +332,9 @@ already the recorded content (nothing to do), the base commit's version (replace
 it, because that is what "changed this file" means), and anything else — **refuse**,
 name the paths, and write nothing at all. A file that is neither what was recorded
 nor what the commit says is somebody else's edit; a refusal that still wrote half
-the plan would be worse than no checkout.
+the plan would be worse than no checkout. A path the recording deleted is removed
+only when it is still the base commit's version; a local edit at that path is the
+same refusal, not a silent deletion.
 
 It writes files, never namespace entries, and it records a row so the far side
 becomes a peer rather than a reader: its first `record` adopts the synced state in
