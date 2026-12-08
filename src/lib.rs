@@ -15,6 +15,8 @@ mod crdt;
 mod doc;
 pub mod docx;
 mod hydrate;
+#[cfg(feature = "mycelium")]
+pub mod mycelium_authz;
 mod path;
 mod pi;
 mod piece;
@@ -52,6 +54,8 @@ pub use doc::{
 };
 pub use docx::{Docx, ImportReport as DocxImportReport, ReadReport as DocxReadReport};
 pub use hydrate::Hydrator;
+#[cfg(feature = "mycelium")]
+pub use mycelium_authz::MyceliumGrantAuthorizer;
 pub use path::normalize_path;
 pub use pi::{ImportReport, import as import_pi, import_incremental as import_pi_incremental};
 pub use piece::{Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, empty_have, fetch};

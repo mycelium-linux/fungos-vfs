@@ -55,6 +55,10 @@ impl Operation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessContext {
     pub principal: String,
+    /// The workload or service acting for the principal, when the host has
+    /// authenticated one. It is not a numeric UID/GID and it is not inferred
+    /// from the transport.
+    pub workload: Option<String>,
     pub tenant: Option<String>,
     pub namespace: String,
     pub trust: AccessTrust,
@@ -66,6 +70,7 @@ impl AccessContext {
     pub fn local(namespace: impl Into<String>) -> Self {
         Self {
             principal: "local".to_string(),
+            workload: None,
             tenant: None,
             namespace: namespace.into(),
             trust: AccessTrust::Local,
@@ -82,10 +87,18 @@ impl AccessContext {
     ) -> Self {
         Self {
             principal: principal.into(),
+            workload: None,
             tenant: Some(tenant.into()),
             namespace: namespace.into(),
             trust: AccessTrust::Remote,
         }
+    }
+
+    /// Bind the authenticated workload to a remote context.
+    #[must_use]
+    pub fn with_workload(mut self, workload: impl Into<String>) -> Self {
+        self.workload = Some(workload.into());
+        self
     }
 
     pub fn is_local(&self) -> bool {
@@ -261,6 +274,7 @@ mod tests {
     fn context(trust: AccessTrust) -> AccessContext {
         AccessContext {
             principal: "p".into(),
+            workload: Some("w".into()),
             tenant: Some("t".into()),
             namespace: "fpl".into(),
             trust,

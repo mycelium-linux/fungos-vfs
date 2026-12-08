@@ -16,6 +16,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
+#[cfg(feature = "mycelium")]
+use fungos_vfs::MyceliumGrantAuthorizer;
 use fungos_vfs::{
     AccessContext, ContentId, DenyAllAuthorizer, Expect, FileEntry, Hydrator, LocalOwnerAuthorizer,
     NodeRole, ObjectIdentity, Operation, Vfs, VfsAuthorizer, VfsError, normalize_path,
@@ -121,6 +123,16 @@ struct Cli {
     /// Remote authorization tenant, required with --principal.
     #[arg(long)]
     tenant: Option<String>,
+    /// Authenticated workload acting for --principal. Required with a signed
+    /// Mycelium grant.
+    #[arg(long)]
+    workload: Option<String>,
+    /// Signed Mycelium grant document (grant + revocation tombstones).
+    #[arg(long)]
+    mycelium_grant: Option<PathBuf>,
+    /// Trusted Mycelium access issuer public key, repeatable.
+    #[arg(long = "mycelium-issuer")]
+    mycelium_issuer: Vec<String>,
     /// Optional Unibus client config used to hydrate cache placeholders.
     #[arg(long)]
     unibus_config: Option<PathBuf>,
@@ -151,14 +163,45 @@ fn run() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| vfs.namespace().to_string());
     vfs.set_namespace(namespace.clone());
+    if cli.mycelium_grant.is_some() {
+        if cli.principal.is_none() || cli.tenant.is_none() || cli.workload.is_none() {
+            bail!("--mycelium-grant requires --principal, --tenant and --workload");
+        }
+        if cli.mycelium_issuer.is_empty() {
+            bail!("--mycelium-grant requires at least one --mycelium-issuer");
+        }
+    }
     let (auth_context, authorizer): (AccessContext, Arc<dyn VfsAuthorizer + Send + Sync>) =
         match (cli.principal.as_deref(), cli.tenant.as_deref()) {
-            (Some(principal), Some(tenant)) => (
-                AccessContext::remote(principal, tenant, namespace),
-                // The host/ACL owner must supply the actual evaluator. A remote
-                // mount without one denies instead of falling back to a CID.
-                Arc::new(DenyAllAuthorizer),
-            ),
+            (Some(principal), Some(tenant)) => {
+                let mut context = AccessContext::remote(principal, tenant, namespace);
+                if let Some(workload) = &cli.workload {
+                    context = context.with_workload(workload);
+                }
+                let authorizer: Arc<dyn VfsAuthorizer + Send + Sync> =
+                    if let Some(path) = &cli.mycelium_grant {
+                        #[cfg(feature = "mycelium")]
+                        {
+                            Arc::new(
+                                MyceliumGrantAuthorizer::new(path, cli.mycelium_issuer.clone())
+                                    .map_err(anyhow::Error::msg)
+                                    .context("build Mycelium grant authorizer")?,
+                            )
+                        }
+                        #[cfg(not(feature = "mycelium"))]
+                        {
+                            bail!(
+                                "this binary was built without the mycelium feature; \
+                                 rebuild with --features fuse,mycelium"
+                            );
+                        }
+                    } else {
+                        // No host evaluator was supplied. A remote mount denies
+                        // instead of falling back to a CID or a numeric UID.
+                        Arc::new(DenyAllAuthorizer)
+                    };
+                (context, authorizer)
+            }
             (None, None) => (
                 AccessContext::local(namespace),
                 // Explicit local-owner semantics: the process already owns the
