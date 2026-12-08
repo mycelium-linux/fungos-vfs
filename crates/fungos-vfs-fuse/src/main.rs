@@ -772,15 +772,51 @@ impl State {
         Ok(())
     }
 
+    /// Apply one write to the open handle after re-checking its authority.
+    ///
+    /// Authorization is not an open-time property. A writable descriptor can
+    /// outlive the grant that opened it, so every write gets the same path
+    /// decision a fresh open would get.
+    fn write_at(&mut self, handle: &OpenHandle, offset: u64, data: &[u8]) -> Result<(), VfsError> {
+        if !handle.writable {
+            return Err(VfsError::AccessDenied {
+                resource: handle.path.clone(),
+                reason: "handle is not writable".into(),
+            });
+        }
+        self.authorize_path(&handle.path, Operation::Write)?;
+        let mut bytes = self
+            .pending
+            .remove(&handle.ino)
+            .unwrap_or_else(|| self.data(handle.ino).unwrap_or_default());
+        let start = offset as usize;
+        if start > bytes.len() {
+            bytes.resize(start, 0);
+        }
+        let end = start.saturating_add(data.len());
+        if end > bytes.len() {
+            bytes.resize(end, 0);
+        }
+        bytes[start..end].copy_from_slice(data);
+        self.pending.insert(handle.ino, bytes);
+        Ok(())
+    }
+
+    /// Commit the buffered version after re-checking authority.
+    ///
+    /// `flush` does not consume the buffer; `fsync` and `release` do. The
+    /// decision is made before the buffer is removed, so a denied commit leaves
+    /// the local bytes intact for the caller to recover.
     fn write_back(&mut self, ino: u64) -> Result<(), VfsError> {
-        let Some(bytes) = self.pending.remove(&ino) else {
-            return Ok(());
-        };
         let path = self
             .paths
             .get(&ino)
             .cloned()
             .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+        self.authorize_path(&path, Operation::Write)?;
+        let Some(bytes) = self.pending.remove(&ino) else {
+            return Ok(());
+        };
         self.vfs
             .put(&path, &bytes, "application/octet-stream", Expect::Any)?;
         Ok(())
@@ -1152,21 +1188,10 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EACCES);
             return;
         }
-        let mut bytes = state
-            .pending
-            .remove(&handle.ino)
-            .unwrap_or_else(|| state.data(handle.ino).unwrap_or_default());
-        let start = offset as usize;
-        if start > bytes.len() {
-            bytes.resize(start, 0);
+        match state.write_at(&handle, offset, data) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(error) => reply.error(errno(&error)),
         }
-        let end = start.saturating_add(data.len());
-        if end > bytes.len() {
-            bytes.resize(end, 0);
-        }
-        bytes[start..end].copy_from_slice(data);
-        state.pending.insert(handle.ino, bytes);
-        reply.written(data.len() as u32);
     }
 
     fn flush(
@@ -1181,9 +1206,48 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        match state.accept(fh) {
-            Ok(_) => reply.ok(),
-            Err(error) => reply.error(error),
+        let handle = match state.accept(fh) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        if handle.writable
+            && let Err(error) = state.authorize_path(&handle.path, Operation::Write)
+        {
+            reply.error(errno(&error));
+            return;
+        }
+        reply.ok()
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            reply.error(Errno::EIO);
+            return;
+        };
+        let handle = match state.accept(fh) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        if !handle.writable {
+            reply.error(Errno::EACCES);
+            return;
+        }
+        match state.write_back(handle.ino) {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 
@@ -1876,6 +1940,41 @@ mod tests {
             state
                 .local_verified(&ContentId::from_bytes(b"cached bytes"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn writable_handle_is_reauthorized_on_write_and_commit() {
+        let auth = TestAuthorizer::allowing("tenant-a");
+        let (_temp, mut state, ino, _context) =
+            state_with_auth(b"before", "tenant-a", auth.clone());
+        let fh = state.open_handle(ino, true).unwrap();
+        let handle = state.accept(fh).unwrap().clone();
+        auth.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            state.write_at(&handle, 0, b"evil"),
+            Err(VfsError::AccessDenied { .. })
+        ));
+        assert!(
+            !state.pending.contains_key(&ino),
+            "denied write left a buffer"
+        );
+
+        auth.allow.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.write_at(&handle, 0, b"after").unwrap();
+        auth.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            state.write_back(ino),
+            Err(VfsError::AccessDenied { .. })
+        ));
+        assert!(
+            state.pending.contains_key(&ino),
+            "denied commit lost the edit"
+        );
+        assert_eq!(
+            state.vfs.get("doc.md").unwrap(),
+            b"before",
+            "denied commit changed the stored bytes"
         );
     }
 
