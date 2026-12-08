@@ -553,10 +553,10 @@ impl State {
 
     fn direct_children(&mut self, prefix: &str) -> Vec<(String, bool)> {
         self.reconcile_children();
-        if let Some((at, children)) = self.children_cache.get(prefix) {
-            if at.elapsed() < CHILD_CACHE_TTL {
-                return children.clone();
-            }
+        if let Some((at, children)) = self.children_cache.get(prefix)
+            && at.elapsed() < CHILD_CACHE_TTL
+        {
+            return children.clone();
         }
         let entries = self.vfs.list(prefix).unwrap_or_default();
         let mut children = HashMap::<String, bool>::new();
@@ -1520,7 +1520,7 @@ mod tests {
             .join("cas")
             .join("objects")
             .join(&hex[..2])
-            .join(&hex);
+            .join(hex);
         std::fs::remove_file(&blob).unwrap();
 
         assert!(state.local_verified(&entry.content_id).unwrap().is_none());
