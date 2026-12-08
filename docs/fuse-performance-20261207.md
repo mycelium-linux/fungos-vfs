@@ -59,24 +59,26 @@ Fixture results (Linux, 5,000 files):
 
 ```text
 old ed3392c:
-mtime_1=2026-12-07 17:01:49.196...
-mtime_2=2026-12-07 17:01:50.310...
-mtime_3=2026-12-07 17:01:51.422...
-stat1000_distinct elapsed=9.00s user=1.51 sys=3.84
-readdir100_bulk elapsed=2.27s user=0.13 sys=0.37
-stat1000_distinct fuse_cpu_ticks=13 db_rchar_delta=53682
-readdir100_bulk fuse_cpu_ticks=122 db_rchar_delta=33029
+mtime_1=2026-12-07 17:03:10.392...
+mtime_2=2026-12-07 17:03:11.500...
+mtime_3=2026-12-07 17:03:12.606...
+find_cold=0.07s find_warm=0.07s
+stat1000_distinct elapsed=3.32s user=0.91 sys=2.42
+readdir100_bulk elapsed=1.14s user=0.08 sys=0.23
+stat1000_distinct fuse_cpu_ticks=4 db_rchar_delta=52777
+readdir100_bulk fuse_cpu_ticks=82 db_rchar_delta=32839
 
 fixed stable-mtime:
-mtime_1=mtime_2=mtime_3=2026-12-07 17:01:28.084...
-stat1000_distinct elapsed=8.95s user=1.59 sys=3.64
-readdir100_bulk elapsed=2.09s user=0.14 sys=0.35
-stat1000_distinct fuse_cpu_ticks=13 db_rchar_delta=53673
-readdir100_bulk fuse_cpu_ticks=114 db_rchar_delta=33085
+mtime_1=mtime_2=mtime_3=2026-12-07 17:03:17.732...
+find_cold=0.06s find_warm=0.06s
+stat1000_distinct elapsed=3.25s user=0.88 sys=2.39
+readdir100_bulk elapsed=1.11s user=0.08 sys=0.24
+stat1000_distinct fuse_cpu_ticks=4 db_rchar_delta=52777
+readdir100_bulk fuse_cpu_ticks=78 db_rchar_delta=32839
 ```
 
 The stable-mtime change fixes the repeated invalidation signal. It does not
-claim to remove the 11.4 ms/readdir root scan (114 CPU ticks / 100 reads), which
+claim to remove the 8.2 ms/readdir root scan (82 CPU ticks / 100 reads), which
 remains a separate candidate amplification for a large Desktop and is not
 changed without an invalidation design. The benchmark's shell CPU is louder than
 the FUSE CPU delta; the per-operation DB/readdir counters are the useful part.

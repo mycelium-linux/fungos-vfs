@@ -50,6 +50,10 @@ echo "mtime_2=$(stat -c %y "$P")"
 sleep 1.1
 echo "mtime_3=$(stat -c %y "$P")"
 
+echo "--- cold/warm traversal ---"
+/usr/bin/time -f 'find_cold elapsed=%e user=%U sys=%S' find "$MNT/artifacts/bulk" -type f -printf '' 2>&1
+/usr/bin/time -f 'find_warm elapsed=%e user=%U sys=%S' find "$MNT/artifacts/bulk" -type f -printf '' 2>&1
+
 T0=$(stat_ticks); R0=$(rchar)
 /usr/bin/time -f 'stat1000_distinct elapsed=%e user=%U sys=%S' sh -c '
   n=0
