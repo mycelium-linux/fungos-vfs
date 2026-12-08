@@ -154,10 +154,10 @@ impl ContentStore {
     pub fn put_verified(&self, bytes: &[u8]) -> Result<ContentId, VfsError> {
         let id = ContentId::from_bytes(bytes);
         let path = self.path_for(&id);
-        if let Ok(existing) = fs::read(&path) {
-            if existing == bytes {
-                return Ok(id);
-            }
+        if let Ok(existing) = fs::read(&path)
+            && existing == bytes
+        {
+            return Ok(id);
         }
         let Some(parent) = path.parent() else {
             return Err(VfsError::InvalidPath(path.display().to_string()));
