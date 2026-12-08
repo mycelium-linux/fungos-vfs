@@ -109,7 +109,9 @@ impl DocFile {
         }
         let (seen, unshown) = match vfs.file(&seen_key(id, actor))? {
             Some(entry) => (
-                Some(String::from_utf8_lossy(&vfs.content(&entry.content_id)?).into_owned()),
+                Some(
+                    String::from_utf8_lossy(&vfs.content_storage(&entry.content_id)?).into_owned(),
+                ),
                 false,
             ),
             None if !doc.is_empty() => (Some(doc.render()), true),
@@ -307,7 +309,7 @@ fn read_ops(vfs: &Vfs, id: &str) -> Result<Vec<(String, Vec<Op>)>> {
         if !under_ops(id, &entry.path) {
             continue;
         }
-        let bytes = vfs.content(&entry.content_id)?;
+        let bytes = vfs.content_storage(&entry.content_id)?;
         let ops: Vec<Op> =
             serde_json::from_slice(&bytes).with_context(|| format!("reading {}", entry.path))?;
         streams.push((entry.path, ops));
@@ -454,7 +456,10 @@ mod tests {
         doc.reconcile(&mut vfs).unwrap();
 
         let id = doc.snapshot(&vfs).unwrap().unwrap();
-        assert_eq!(vfs.content(&id).unwrap(), format!("{BASE}\n").as_bytes());
+        assert_eq!(
+            vfs.content_storage(&id).unwrap(),
+            format!("{BASE}\n").as_bytes()
+        );
     }
 
     #[test]

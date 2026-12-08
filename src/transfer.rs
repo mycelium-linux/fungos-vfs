@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].path, "p/target/debug/app");
         assert_eq!(
-            vfs.content(&cached[0].content_id).unwrap(),
+            vfs.content_storage(&cached[0].content_id).unwrap(),
             b"linked binary\n",
             "the bytes are in the store, reachable by content id"
         );
