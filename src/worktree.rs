@@ -161,6 +161,9 @@ pub struct CheckoutReport {
     /// Were the base commit's version, so laying the in-between over them is not
     /// a loss.
     pub replaced: usize,
+    /// Paths the recording deleted, removed from the checkout after the in-between
+    /// was laid down.
+    pub removed: usize,
     /// Bytes of carried commit fetched into this repository first, when it had
     /// never seen the base.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -786,8 +789,12 @@ fn checkout_leased(
         .into_iter()
         .filter(|entry| entry.path.starts_with(&needle) && entry.hydration == Hydration::Present)
         .collect();
+    let deleted = read_recording(vfs, namespace)?
+        .map(|recording| recording.removed)
+        .unwrap_or_default();
 
     let mut plan: Vec<(String, ContentId, PathBuf)> = Vec::new();
+    let mut remove_plan: Vec<(String, PathBuf)> = Vec::new();
     let mut conflicts = Vec::new();
     let mut report = CheckoutReport {
         name: options.name.clone(),
@@ -826,6 +833,28 @@ fn checkout_leased(
         }
     }
 
+    // A deletion is a namespace absence, so it is not in `entries`. The sidecar
+    // names it; apply it only when the file is still the base's, or when the
+    // caller explicitly asked to replace local work. An untracked file at the
+    // deleted path is not ours to remove.
+    for rel in deleted {
+        let target = options.path.join(&rel);
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                if options.force || is_pristine(&options.path, base, &rel) {
+                    remove_plan.push((rel, target));
+                } else {
+                    conflicts.push(rel);
+                }
+            }
+            Ok(_) => conflicts.push(rel),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", target.display()));
+            }
+        }
+    }
+
     if !conflicts.is_empty() {
         conflicts.sort();
         bail!(
@@ -839,6 +868,11 @@ fn checkout_leased(
 
     for (_rel, content_id, target) in plan {
         place(vfs, &content_id, &target)?;
+    }
+    for (rel, target) in remove_plan {
+        fs::remove_file(&target).with_context(|| format!("removing {}", target.display()))?;
+        report.removed += 1;
+        let _ = rel;
     }
 
     // This machine now has a recording of its own: the same address, the same
@@ -1112,6 +1146,11 @@ pub struct WorktreeRecording {
     pub branch: Option<String>,
     pub base_commit: String,
     pub head: String,
+    /// Paths the recording deleted relative to the base. Present paths travel as
+    /// namespace entries; an absence has no entry of its own, so the sidecar has
+    /// to name it or a checkout on the far side cannot apply the deletion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1166,6 +1205,10 @@ fn write_recording(
         .base_advanced_to
         .clone()
         .unwrap_or_else(|| report.base_commit.clone());
+    let removed = overrides(vfs, &known.name)?
+        .into_iter()
+        .filter_map(|(path, entry)| (entry.op == Planned::Remove).then_some(path))
+        .collect();
     let recording = WorktreeRecording {
         schema: RECORDING_SCHEMA.to_string(),
         project,
@@ -1176,6 +1219,7 @@ fn write_recording(
         branch,
         base_commit: head.clone(),
         head,
+        removed,
         task: options.task.clone(),
         session: options.session.clone(),
         actor: vfs.writer().actor.clone(),
@@ -2564,6 +2608,61 @@ mod tests {
         assert_eq!(
             a.get(&format!("{}/src/file003.txt", page.prefix)).unwrap(),
             body(3, " (from b)").into_bytes()
+        );
+    }
+
+    #[test]
+    fn a_second_store_removes_a_file_deleted_in_the_recording() {
+        let base = scratch("handoff-delete");
+        let (repo, _) = repository(&base, 6);
+        let mut a = open_root(&base, "a");
+        let mut b = open_root(&base, "b");
+        b.set_actor("agent-b");
+
+        fs::remove_file(repo.join("src/file004.txt")).unwrap();
+        materialize(&mut a, &repo, "main", &repo, None, "projects").unwrap();
+        let recorded = record(&mut a, "main", &RecordOptions::new("agent-a")).unwrap();
+        assert_eq!(recorded.removed, 1, "{recorded:#?}");
+        crate::attach_project(&mut a, &repo, None, "projects", false).unwrap();
+
+        let request = crate::SyncRequest::new(b.sync_cursor().unwrap(), 500);
+        let response = a.serve_sync(&request).unwrap();
+        b.apply_sync(&response).unwrap();
+
+        let clone = base.join("b-checkout");
+        assert!(
+            std::process::Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&repo)
+                .arg(&clone)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(clone.join("src/file004.txt").exists());
+        let report = checkout(
+            &mut b,
+            &CheckoutOptions {
+                name: "main".to_string(),
+                path: clone.clone(),
+                project: Some("repo".to_string()),
+                prefix: "projects".to_string(),
+                commit: None,
+                force: false,
+                to_base: true,
+                owner: "agent-b:1".to_string(),
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1, "{report:#?}");
+        assert!(
+            !clone.join("src/file004.txt").exists(),
+            "the recording's deletion reached the far side"
+        );
+        assert!(
+            clone.join("src/file000.txt").exists(),
+            "an unrelated base file stays"
         );
     }
 
