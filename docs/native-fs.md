@@ -11,6 +11,14 @@ placeholders through Unibus when `--unibus-config` is supplied. Writes are
 buffered for the open file and become a new immutable content version on
 release.
 
+## Adjacent outbound identity
+
+Outbound SSH identity and signing are documented in
+[outbound-ssh-identity.md](outbound-ssh-identity.md) as a roadmap note. VFS
+stores public metadata, content IDs and receipts; it is not a private-key store
+or a second identity registry. UID/GID remains a local socket/ownership
+projection, not a VFS ACL.
+
 ## Build
 
 macOS needs macFUSE and `pkg-config`:
