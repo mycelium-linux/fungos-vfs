@@ -589,6 +589,7 @@ impl State {
     /// zero-length read; returning the whole file for one page is a different
     /// contract and hides truncation. A placeholder with no hydrator is an
     /// explicit EIO, never an empty successful read.
+    #[cfg(test)]
     fn read_at(&mut self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
         let bytes = self.data(ino).map_err(|error| errno(&error))?;
         let start = (offset as usize).min(bytes.len());
