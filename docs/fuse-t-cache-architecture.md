@@ -111,6 +111,23 @@ because only the first call scans; later calls use the change-cursor-backed
 directory cache. Metadata reads remain one local SQLite lookup per distinct
 path, and no hydrator is configured in this fixture (`network_bytes=0`).
 
+Disposable Linux latency samples (Python caller overhead included; 5,000 distinct
+files, 1,000 repeated reads):
+
+```text
+baseline 0635430:
+stat  p50=0.0268 ms p95=0.0396 ms max=0.6508 ms
+read  p50=0.1009 ms p95=0.1421 ms max=0.5143 ms
+
+patched:
+stat  p50=0.0256 ms p95=0.0387 ms max=0.2200 ms
+read  p50=0.1136 ms p95=0.1579 ms max=0.3939 ms
+```
+
+These are Linux/FUSE3 fixture numbers, not macOS FUSE-T measurements. The read
+path was not made faster in this slice; it now rejects unverified local bytes and
+pins the descriptor's CID.
+
 ## Invariants preserved
 
 - ACL/mode handling is unchanged; no ACL or device changes were made.
