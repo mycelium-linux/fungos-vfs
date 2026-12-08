@@ -36,6 +36,21 @@ mkdir -p ~/fungOS
   --mount ~/fungOS
 ```
 
+Name the shared content store explicitly when the mount is started by a service
+whose HOME/XDG_DATA_HOME may differ from the user who owns the roots:
+
+```sh
+~/.local/bin/fungos-vfs-fuse \
+  --root ~/.local/share/fungos/desktops/fpl \
+  --cas ~/.local/share/fungos-vfs \
+  --mount ~/Desktop/fpl \
+  --allow-other
+```
+
+A root whose namespace says `present` but whose content was moved by the
+existing `fungos-vfs migrate` lifecycle must read from that shared store, not
+from the retired per-root `objects/` directory.
+
 Cache node with pull-through hydration:
 
 ```sh

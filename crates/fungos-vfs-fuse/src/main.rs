@@ -103,6 +103,10 @@ struct Cli {
     mount: PathBuf,
     #[arg(long, value_enum, default_value_t = RoleArg::Full)]
     role: RoleArg,
+    /// Explicit shared content store. Defaults to the same machine-level store
+    /// as `fungos-vfs`; naming it keeps a mount independent of HOME/XDG_DATA_HOME.
+    #[arg(long)]
+    cas: Option<PathBuf>,
     /// Optional Unibus client config used to hydrate cache placeholders.
     #[arg(long)]
     unibus_config: Option<PathBuf>,
@@ -123,8 +127,11 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut vfs = Vfs::open_with_role(&cli.root, cli.role.into())
-        .with_context(|| format!("open VFS at {}", cli.root.display()))?;
+    let mut vfs = match &cli.cas {
+        Some(cas) => Vfs::open_with(&cli.root, cli.role.into(), Some(cas)),
+        None => Vfs::open_with_role(&cli.root, cli.role.into()),
+    }
+    .with_context(|| format!("open VFS at {}", cli.root.display()))?;
     // Claim this mount's generation before any handle is issued. Handles from a
     // previous mount carry a different one, so the kernel and NFS clients get
     // `ESTALE` and retry a lookup instead of silently reading another file.
@@ -1122,5 +1129,54 @@ mod tests {
 
         assert_ne!(first.generation, second.generation);
         assert_eq!(generation_attr(first.generation).0, first.generation);
+    }
+
+    /// Exact FPL Canvas artifact. This is the file that the old mount returned
+    /// EIO for while `fungos-vfs stat/get` and MCP reported it present.
+    const CANVAS_ARTIFACT: &[u8] = include_bytes!("../tests/fixtures/canvas/00-base-2560x1440.png");
+    const CANVAS_PATH: &str = "artifacts/media/canvas/00-base-2560x1440.png";
+
+    #[test]
+    fn exact_canvas_artifact_reads_after_a_legacy_root_moves_to_the_shared_store() {
+        use std::fs;
+
+        use fungos_vfs::{Expect, LEGACY_STATE_DIR, STATE_DIR, migrate_storage_with_cas};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fpl");
+        let staging = temp.path().join("staging");
+        let shared = temp.path().join("shared");
+
+        // Write with the old per-root layout and an explicit staging store, then
+        // put the state and blob where a pre-migration root would have them.
+        let entry = {
+            let mut vfs = Vfs::open_with(&root, NodeRole::Full, Some(&staging)).unwrap();
+            vfs.put(CANVAS_PATH, CANVAS_ARTIFACT, "image/png", Expect::Any)
+                .unwrap()
+        };
+        fs::rename(root.join(STATE_DIR), root.join(LEGACY_STATE_DIR)).unwrap();
+        let hex = entry.content_id.hex();
+        let from = staging.join("objects").join(&hex[..2]).join(&hex);
+        let to = root
+            .join(LEGACY_STATE_DIR)
+            .join("objects")
+            .join(&hex[..2])
+            .join(hex);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(from, to).unwrap();
+
+        // The migration is the existing storage lifecycle operation; after it
+        // the namespace says present while the only object is in the shared
+        // store. A FUSE read must use that store, not the retired per-root one.
+        migrate_storage_with_cas(&root, Some(&shared)).unwrap();
+        let mut vfs = Vfs::open_with(&root, NodeRole::Full, Some(&shared)).unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let ino = state.ino_for(CANVAS_PATH, false);
+        assert_eq!(state.data(ino).unwrap(), CANVAS_ARTIFACT);
+        assert_eq!(
+            state.entry(CANVAS_PATH).unwrap().hydration,
+            fungos_vfs::Hydration::Present
+        );
     }
 }
