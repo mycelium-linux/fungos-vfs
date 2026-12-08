@@ -543,9 +543,8 @@ impl State {
             self.children_cache.clear();
         } else {
             for change in changes {
-                if let Some(parent) = parent_path(&change.path) {
-                    self.children_cache.remove(&parent);
-                }
+                let parent = parent_path(&change.path).unwrap_or_default();
+                self.children_cache.remove(&parent);
                 self.children_cache.remove(&change.path);
             }
         }
