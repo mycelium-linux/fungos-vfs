@@ -18,6 +18,12 @@ license = "GPL-3.0-or-later"
 description = "Local-first content-addressed VFS for fungOS"
 repository = "https://github.com/fungOS-linux/fungos-vfs"
 
+[features]
+# Project signed Mycelium access records into the VFS authorizer seam. The
+# dependency is optional so a local-owner build does not fetch the identity
+# lane.
+mycelium = ["dep:mycelium-peer-protocol"]
+
 [dependencies]
 anyhow = "1"
 # Pi writes image blocks base64-encoded; the store keeps bytes, and decoding is a
@@ -35,6 +41,9 @@ thiserror = "2"
 # The container. Only the deflate codec is wanted: an OOXML part is never stored
 # with anything else, and pulling in zopfli would buy nothing but compile time.
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+# Canonical signed resource grants and revocations. No second identity or ACL
+# registry lives in this crate.
+mycelium-peer-protocol = { git = "https://github.com/mycelium-linux/mycelium.git", rev = "ab47aea09f2d8a4cc64fac039d10d06b64d2ce6c", optional = true }
 
 # The QUIC carrier (`src/quic.rs`). `quinn` brings its own rustls, and it is
 # re-exported as `quinn::rustls`, so there is no second rustls to keep in step.
@@ -67,8 +76,13 @@ tokio = { version = "1", default-features = false, features = [
 libc = "0.2"
 
 [dev-dependencies]
+ed25519-dalek = "2"
 tempfile = "3"
 
 [[bin]]
 name = "fungos-vfs"
 path = "src/main.rs"
+
+[[example]]
+name = "make_mycelium_grant"
+required-features = ["mycelium"]

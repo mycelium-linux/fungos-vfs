@@ -8,6 +8,7 @@ repository = "https://github.com/fungOS-linux/fungos-vfs"
 [features]
 default = []
 fuse = ["dep:fuser"]
+mycelium = ["fungos-vfs/mycelium"]
 
 [dependencies]
 anyhow = "1"

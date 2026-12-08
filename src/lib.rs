@@ -5,6 +5,7 @@
 //! pull-through cache. Distributed transport is deliberately outside this crate.
 
 mod anchor;
+pub mod authz;
 mod bus;
 mod carry;
 mod cid;
@@ -14,6 +15,8 @@ mod crdt;
 mod doc;
 pub mod docx;
 mod hydrate;
+#[cfg(feature = "mycelium")]
+pub mod mycelium_authz;
 mod path;
 mod pi;
 mod piece;
@@ -33,6 +36,10 @@ mod vfs;
 mod worktree;
 
 pub use anchor::{Anchor, Comment, CommentBook, CommentOp, Resolution, Stamp, Thread};
+pub use authz::{
+    AccessContext, AccessDecision, AccessTrust, ContentAccessRequest, DenyAllAuthorizer,
+    LocalOwnerAuthorizer, Operation, PathAccessRequest, SnapshotAccessRequest, VfsAuthorizer,
+};
 pub use bus::{
     CONTENT_AVAILABLE_KIND, CONTENT_DATA_KIND, CONTENT_ERROR_KIND, CONTENT_FETCH_KIND,
     ContentAvailable, ContentData, ContentError, ContentFetch, MAX_CONTENT_BYTES, MAX_RANGE_BYTES,
@@ -47,6 +54,8 @@ pub use doc::{
 };
 pub use docx::{Docx, ImportReport as DocxImportReport, ReadReport as DocxReadReport};
 pub use hydrate::Hydrator;
+#[cfg(feature = "mycelium")]
+pub use mycelium_authz::MyceliumGrantAuthorizer;
 pub use path::normalize_path;
 pub use pi::{ImportReport, import as import_pi, import_incremental as import_pi_incremental};
 pub use piece::{Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, empty_have, fetch};
@@ -66,6 +75,7 @@ pub use session::{
     Role, Session, SessionSummary, ToolCall, Turn, Usage, blob_key as session_blob_key,
     record_key as session_record_key,
 };
+pub use store::ObjectIdentity;
 pub use stream::{MAX_FRAME, PullClient, Resume, STREAM_VERSION, SnapshotHeader, StreamRequest};
 pub use sync::{
     ApplyOutcome, CompactionReport, ContentBlob, Divergence, MESSAGE_VERSION, SessionId, Snapshot,

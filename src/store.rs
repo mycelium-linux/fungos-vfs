@@ -17,7 +17,8 @@
 use std::{
     collections::HashSet,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -94,6 +95,19 @@ pub struct LegacyMigration {
 }
 
 /// The content store every VFS root on this machine shares.
+/// Stable-enough identity of one immutable object file.
+///
+/// The digest is the authority. This is the cheap identity check used while a
+/// descriptor is open: if the object file has not been replaced or rewritten,
+/// a previously verified digest does not need to be recomputed on every read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified_ns: i128,
+}
+
 pub struct ContentStore {
     /// The data directory: `objects/` and `roots/` live under it.
     data: PathBuf,
@@ -133,6 +147,78 @@ impl ContentStore {
         let id = ContentId::from_bytes(bytes);
         let path = self.path_for(&id);
         if path.exists() {
+            return Ok(id);
+        }
+        let Some(parent) = path.parent() else {
+            return Err(VfsError::InvalidPath(path.display().to_string()));
+        };
+        fs::create_dir_all(parent)?;
+        let temporary = temporary_path(&path);
+        fs::write(&temporary, bytes)?;
+        fs::rename(temporary, &path)?;
+        Ok(id)
+    }
+
+    /// Identity of the object file, if a local copy exists.
+    pub fn object_identity(&self, id: &ContentId) -> Option<ObjectIdentity> {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.path_for(id);
+        let path = if path.is_file() {
+            path
+        } else {
+            self.legacy_path_for(id)?
+        };
+        let metadata = fs::metadata(path).ok()?;
+        let modified_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as i128)
+            .unwrap_or(0);
+        Some(ObjectIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified_ns,
+        })
+    }
+
+    /// Read only the requested byte range from the local immutable object.
+    ///
+    /// This deliberately does not hash the whole object: callers use
+    /// `object_identity` to decide whether a prior verification is still valid.
+    pub fn read_range(
+        &self,
+        id: &ContentId,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, VfsError> {
+        let path = self.path_for(id);
+        let path = if path.is_file() {
+            path
+        } else {
+            self.legacy_path_for(id)
+                .ok_or_else(|| VfsError::NotHydrated(id.to_string()))?
+        };
+        let mut file = fs::File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.take(u64::from(length)).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// File bytes, replacing a damaged existing object atomically.
+    ///
+    /// `put` treats an existing path as proof that the content is filed. That
+    /// is the right fast path for ordinary writes, but not for pull-through
+    /// hydration: a present object whose bytes no longer hash to its name must
+    /// be repaired, or the local verified-cache check can never succeed.
+    pub fn put_verified(&self, bytes: &[u8]) -> Result<ContentId, VfsError> {
+        let id = ContentId::from_bytes(bytes);
+        let path = self.path_for(&id);
+        if let Ok(existing) = fs::read(&path)
+            && existing == bytes
+        {
             return Ok(id);
         }
         let Some(parent) = path.parent() else {
@@ -336,6 +422,36 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    #[test]
+    fn a_range_read_is_bounded_and_identity_changes_with_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ContentStore::open(temp.path(), None).unwrap();
+        let bytes: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
+        let id = store.put(&bytes).unwrap();
+        let before = store.object_identity(&id).unwrap();
+        assert_eq!(store.read_range(&id, 100, 32).unwrap(), &bytes[100..132]);
+        assert_eq!(store.read_range(&id, 4090, 32).unwrap(), &bytes[4090..]);
+
+        let path = store.path_for(&id);
+        std::fs::write(&path, &bytes[..2048]).unwrap();
+        let after = store.object_identity(&id).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(store.read_range(&id, 0, 16).unwrap(), &bytes[..16]);
+    }
+
+    #[test]
+    fn put_verified_repairs_a_corrupt_existing_object() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ContentStore::open(temp.path(), None).unwrap();
+        let bytes = b"content that must match its name";
+        let id = store.put(bytes).unwrap();
+        let path = store.path_for(&id);
+        std::fs::write(&path, b"corrupt").unwrap();
+
+        assert_eq!(store.put_verified(bytes).unwrap(), id);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

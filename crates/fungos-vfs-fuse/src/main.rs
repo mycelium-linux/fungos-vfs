@@ -11,14 +11,17 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
-#[cfg(test)]
-use fungos_vfs::ContentId;
-use fungos_vfs::{Expect, NodeRole, Vfs, VfsError, normalize_path};
+#[cfg(feature = "mycelium")]
+use fungos_vfs::MyceliumGrantAuthorizer;
+use fungos_vfs::{
+    AccessContext, ContentId, DenyAllAuthorizer, Expect, FileEntry, Hydrator, LocalOwnerAuthorizer,
+    NodeRole, ObjectIdentity, Operation, Vfs, VfsAuthorizer, VfsError, normalize_path,
+};
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -105,6 +108,31 @@ struct Cli {
     mount: PathBuf,
     #[arg(long, value_enum, default_value_t = RoleArg::Full)]
     role: RoleArg,
+    /// Explicit shared content store. Naming it keeps a mount independent of
+    /// HOME/XDG_DATA_HOME and makes the pull-through CAS the one that is used.
+    #[arg(long)]
+    cas: Option<PathBuf>,
+    /// Logical namespace bound to this mount for authorization. Defaults to
+    /// the VFS namespace (FUNGOS_VFS_NAMESPACE or the root name).
+    #[arg(long)]
+    namespace: Option<String>,
+    /// Remote authorization principal. Supplying this selects a remote context;
+    /// without a host authorizer the mount fails closed.
+    #[arg(long)]
+    principal: Option<String>,
+    /// Remote authorization tenant, required with --principal.
+    #[arg(long)]
+    tenant: Option<String>,
+    /// Authenticated workload acting for --principal. Required with a signed
+    /// Mycelium grant.
+    #[arg(long)]
+    workload: Option<String>,
+    /// Signed Mycelium grant document (grant + revocation tombstones).
+    #[arg(long)]
+    mycelium_grant: Option<PathBuf>,
+    /// Trusted Mycelium access issuer public key, repeatable.
+    #[arg(long = "mycelium-issuer")]
+    mycelium_issuer: Vec<String>,
     /// Optional Unibus client config used to hydrate cache placeholders.
     #[arg(long)]
     unibus_config: Option<PathBuf>,
@@ -125,8 +153,63 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut vfs = Vfs::open_with_role(&cli.root, cli.role.into())
-        .with_context(|| format!("open VFS at {}", cli.root.display()))?;
+    let mut vfs = match &cli.cas {
+        Some(cas) => Vfs::open_with(&cli.root, cli.role.into(), Some(cas)),
+        None => Vfs::open_with_role(&cli.root, cli.role.into()),
+    }
+    .with_context(|| format!("open VFS at {}", cli.root.display()))?;
+    let namespace = cli
+        .namespace
+        .clone()
+        .unwrap_or_else(|| vfs.namespace().to_string());
+    vfs.set_namespace(namespace.clone());
+    if cli.mycelium_grant.is_some() {
+        if cli.principal.is_none() || cli.tenant.is_none() || cli.workload.is_none() {
+            bail!("--mycelium-grant requires --principal, --tenant and --workload");
+        }
+        if cli.mycelium_issuer.is_empty() {
+            bail!("--mycelium-grant requires at least one --mycelium-issuer");
+        }
+    }
+    let (auth_context, authorizer): (AccessContext, Arc<dyn VfsAuthorizer + Send + Sync>) =
+        match (cli.principal.as_deref(), cli.tenant.as_deref()) {
+            (Some(principal), Some(tenant)) => {
+                let mut context = AccessContext::remote(principal, tenant, namespace);
+                if let Some(workload) = &cli.workload {
+                    context = context.with_workload(workload);
+                }
+                let authorizer: Arc<dyn VfsAuthorizer + Send + Sync> =
+                    if let Some(path) = &cli.mycelium_grant {
+                        #[cfg(feature = "mycelium")]
+                        {
+                            Arc::new(
+                                MyceliumGrantAuthorizer::new(path, cli.mycelium_issuer.clone())
+                                    .map_err(anyhow::Error::msg)
+                                    .context("build Mycelium grant authorizer")?,
+                            )
+                        }
+                        #[cfg(not(feature = "mycelium"))]
+                        {
+                            bail!(
+                                "this binary was built without the mycelium feature; \
+                                 rebuild with --features fuse,mycelium"
+                            );
+                        }
+                    } else {
+                        // No host evaluator was supplied. A remote mount denies
+                        // instead of falling back to a CID or a numeric UID.
+                        Arc::new(DenyAllAuthorizer)
+                    };
+                (context, authorizer)
+            }
+            (None, None) => (
+                AccessContext::local(namespace),
+                // Explicit local-owner semantics: the process already owns the
+                // store and mount. This is not a remote grant.
+                Arc::new(LocalOwnerAuthorizer),
+            ),
+            _ => bail!("--principal and --tenant must be supplied together"),
+        };
     // Claim this mount's generation before any handle is issued. Handles from a
     // previous mount carry a different one, so the kernel and NFS clients get
     // `ESTALE` and retry a lookup instead of silently reading another file.
@@ -151,7 +234,7 @@ fn run() -> anyhow::Result<()> {
         bail!("mount point is not a directory: {}", cli.mount.display());
     }
 
-    let fs = FungosFs::new(vfs, hydrator);
+    let fs = FungosFs::new_with_auth(vfs, hydrator, auth_context, authorizer);
     #[allow(unused_mut)]
     let mut options = vec![
         MountOption::RW,
@@ -171,6 +254,35 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One open file's immutable pin.
+///
+/// A path is mutable metadata. An open descriptor is not: it names the
+/// version/CID that was current when it was opened, so a rename, remote edit, or
+/// atomic replace cannot silently turn one descriptor's reads into another
+/// version's bytes.
+#[derive(Clone, Debug, PartialEq)]
+struct OpenHandle {
+    generation: u64,
+    ino: u64,
+    path: String,
+    content_id: Option<ContentId>,
+    version: u64,
+    writable: bool,
+}
+
+/// Directory results are bounded even if a peer advisory is missed.
+const CHILD_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn vfs_latest_change_id(vfs: &Vfs) -> i64 {
+    vfs.latest_change_id().unwrap_or(0)
+}
+
+fn slice_range(bytes: &[u8], offset: u64, size: u32) -> Vec<u8> {
+    let start = (offset as usize).min(bytes.len());
+    let end = start.saturating_add(size as usize).min(bytes.len());
+    bytes[start..end].to_vec()
+}
+
 struct State {
     vfs: Vfs,
     hydrator: Option<Arc<UnibusHydrator>>,
@@ -181,11 +293,36 @@ struct State {
     paths: HashMap<u64, String>,
     dirs: HashMap<String, bool>,
     pending: HashMap<u64, Vec<u8>>,
+    /// Per-open pins, not one mount-wide handle. A handle is removed on release.
+    handles: HashMap<u64, OpenHandle>,
+    next_handle: u64,
+    /// Direct-child results keyed by prefix. They are invalidated from the
+    /// durable VFS change feed, not rebuilt by a global namespace scan.
+    children_cache: HashMap<String, (Instant, Vec<(String, bool)>)>,
+    change_cursor: i64,
+    change_checked: Instant,
+    /// Digests already verified for an unchanged CAS object identity.
+    verified_objects: HashMap<ContentId, ObjectIdentity>,
+    /// Authorization context is checked before every cached/range/content read.
+    auth_context: AccessContext,
+    authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
 }
 
 impl State {
+    #[cfg(test)]
     fn new(vfs: Vfs, hydrator: Option<Arc<UnibusHydrator>>) -> Self {
+        let context = AccessContext::local(vfs.namespace());
+        Self::new_with_auth(vfs, hydrator, context, Arc::new(LocalOwnerAuthorizer))
+    }
+
+    fn new_with_auth(
+        vfs: Vfs,
+        hydrator: Option<Arc<UnibusHydrator>>,
+        auth_context: AccessContext,
+        authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
+    ) -> Self {
         let generation = vfs.generation();
+        let change_cursor = vfs_latest_change_id(&vfs);
         let mut state = Self {
             vfs,
             hydrator,
@@ -194,6 +331,14 @@ impl State {
             paths: HashMap::from([(ROOT, String::new())]),
             dirs: HashMap::from([(String::new(), true)]),
             pending: HashMap::new(),
+            handles: HashMap::new(),
+            next_handle: 1,
+            children_cache: HashMap::new(),
+            change_cursor,
+            change_checked: Instant::now(),
+            verified_objects: HashMap::new(),
+            auth_context,
+            authorizer,
         };
         state.seed_namespace();
         state
@@ -257,27 +402,88 @@ impl State {
         self.paths.get(&ino).cloned()
     }
 
-    /// The file handle this mount issues for every open.
+    /// Issue a per-open handle and pin the current version/CID.
     ///
-    /// A FUSE handle is opaque to the kernel and comes back on every request
-    /// that carries one, which makes it the one place a generation can ride
-    /// along to the request that consumes it. Stamping the store generation
-    /// here is what separates a handle minted before a restart from one minted
-    /// after: the inode number alone cannot, because it is a hash of a path.
-    fn handle(&self) -> FileHandle {
-        FileHandle(self.generation)
+    /// The handle number is not the inode and not the store generation. It is a
+    /// distinct open-file token, so two descriptors can pin different versions
+    /// of the same path without either being reinterpreted after a replace.
+    fn open_handle(&mut self, ino: u64, writable: bool) -> Result<FileHandle, VfsError> {
+        let path = self
+            .paths
+            .get(&ino)
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+        let entry = self.vfs.file(&path)?;
+        let (content_id, version) = match &entry {
+            Some(entry) => (Some(entry.content_id.clone()), entry.version),
+            None if self.pending.contains_key(&ino) => (None, 0),
+            None => return Err(VfsError::NotFound(path)),
+        };
+        let token = self.generation.wrapping_shl(32) ^ self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        self.handles.insert(
+            token,
+            OpenHandle {
+                generation: self.generation,
+                ino,
+                path,
+                content_id,
+                version,
+                writable,
+            },
+        );
+        Ok(FileHandle(token))
     }
 
-    /// Reject a handle minted under a different store generation.
-    ///
-    /// `ESTALE` is the answer a client can act on: it forgets the handle, looks
-    /// the path up again, and continues against the current generation.
-    fn accept(&self, handle: FileHandle) -> Result<(), Errno> {
-        if handle == self.handle() {
-            Ok(())
-        } else {
-            Err(Errno::ESTALE)
-        }
+    /// Resolve a live handle, refusing a handle from an earlier mount.
+    fn accept(&self, handle: FileHandle) -> Result<&OpenHandle, Errno> {
+        self.handles
+            .get(&handle.0)
+            .filter(|open| open.generation == self.generation)
+            .ok_or(Errno::ESTALE)
+    }
+
+    fn release_handle(&mut self, handle: FileHandle) -> Option<OpenHandle> {
+        self.handles
+            .get(&handle.0)
+            .filter(|open| open.generation == self.generation)
+            .cloned()
+            .and_then(|open| self.handles.remove(&handle.0).map(|_| open))
+    }
+    fn open_dir_handle(&mut self, ino: u64) -> Result<FileHandle, VfsError> {
+        let path = self
+            .paths
+            .get(&ino)
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+        let token = self.generation.wrapping_shl(32) ^ self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        self.handles.insert(
+            token,
+            OpenHandle {
+                generation: self.generation,
+                ino,
+                path,
+                content_id: None,
+                version: 0,
+                writable: false,
+            },
+        );
+        Ok(FileHandle(token))
+    }
+
+    fn accept_for(&self, handle: FileHandle, ino: u64) -> Result<&OpenHandle, Errno> {
+        self.accept(handle).and_then(|open| {
+            if open.ino == ino {
+                Ok(open)
+            } else {
+                Err(Errno::ESTALE)
+            }
+        })
+    }
+
+    fn invalidate_children(&mut self) {
+        self.children_cache.clear();
     }
 
     fn is_dir(&self, ino: u64) -> bool {
@@ -310,8 +516,117 @@ impl State {
         }
     }
 
-    fn entry(&self, path: &str) -> Option<fungos_vfs::FileEntry> {
+    fn entry(&self, path: &str) -> Option<FileEntry> {
         self.vfs.file(path).ok().flatten()
+    }
+    fn authorize_content(&self, content_id: &ContentId) -> Result<(), VfsError> {
+        self.vfs
+            .authorize_content(content_id, &self.auth_context, self.authorizer.as_ref())
+    }
+
+    fn authorize_path(&self, path: &str, operation: Operation) -> Result<(), VfsError> {
+        self.vfs.authorize_path(
+            path,
+            operation,
+            &self.auth_context,
+            self.authorizer.as_ref(),
+        )
+    }
+
+    /// A local CAS hit is only a hit after the bytes prove they are the CID.
+    ///
+    /// This is deliberately before the hydrator: an immutable local copy that
+    /// matches its digest costs no network, while a missing or corrupt copy is a
+    /// miss. A corrupt copy is not returned as a successful read.
+    fn local_verified(&mut self, content_id: &ContentId) -> Result<Option<Vec<u8>>, VfsError> {
+        self.authorize_content(content_id)?;
+        let Some(identity) = self.vfs.content_identity(content_id) else {
+            return Ok(None);
+        };
+        let bytes = match self.vfs.content(content_id) {
+            Ok(bytes) => bytes,
+            Err(VfsError::NotHydrated(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if ContentId::from_bytes(&bytes) != *content_id {
+            self.verified_objects.remove(content_id);
+            return Ok(None);
+        }
+        self.verified_objects.insert(content_id.clone(), identity);
+        Ok(Some(bytes))
+    }
+
+    /// A bounded read from a previously verified immutable object.
+    ///
+    /// The first access verifies the digest. Later reads only re-check the
+    /// object's cheap file identity; a replacement, truncation or mtime change
+    /// falls back to a full verification. This avoids hashing the whole CAD or
+    /// video object for every page while keeping the digest authoritative.
+    fn local_range(
+        &mut self,
+        content_id: &ContentId,
+        offset: u64,
+        size: u32,
+    ) -> Result<Option<Vec<u8>>, VfsError> {
+        self.authorize_content(content_id)?;
+        let Some(identity) = self.vfs.content_identity(content_id) else {
+            return Ok(None);
+        };
+        if self.verified_objects.get(content_id) != Some(&identity) {
+            let bytes = self.vfs.content(content_id)?;
+            if ContentId::from_bytes(&bytes) != *content_id {
+                self.verified_objects.remove(content_id);
+                return Ok(None);
+            }
+            self.verified_objects.insert(content_id.clone(), identity);
+        }
+        let bytes = self.vfs.content_range(content_id, offset, size)?;
+        Ok(Some(bytes))
+    }
+
+    /// Fetch and atomically publish a verified cold miss.
+    ///
+    /// `Vfs::hydrate` verifies the incoming bytes against the registered CID and
+    /// writes them through the shared CAS. The read returns only the verified
+    /// local copy, never unverified network bytes.
+    fn hydrating_error(&self) -> VfsError {
+        VfsError::NotHydrated("no local verified copy and no hydrator".into())
+    }
+
+    fn content_for(
+        &mut self,
+        path: &str,
+        content_id: &ContentId,
+        size: u64,
+    ) -> Result<Vec<u8>, VfsError> {
+        if let Some(bytes) = self
+            .pending
+            .get(&self.inodes.get(path).copied().unwrap_or(0))
+            .cloned()
+        {
+            return Ok(bytes);
+        }
+        if let Some(bytes) = self.local_verified(content_id)? {
+            self.verified_objects.insert(
+                content_id.clone(),
+                self.vfs
+                    .content_identity(content_id)
+                    .ok_or_else(|| VfsError::NotHydrated(content_id.to_string()))?,
+            );
+            return Ok(bytes);
+        }
+        let Some(hydrator) = self.hydrator.clone() else {
+            return Err(self.hydrating_error());
+        };
+        let bytes = hydrator.fetch(path, content_id, size)?;
+        if ContentId::from_bytes(&bytes) != *content_id {
+            return Err(VfsError::InvalidContentId(content_id.to_string()));
+        }
+        // Persist the verified bytes in the shared CAS and mark the namespace
+        // present. This is the pull-through cache, once per CID, not per read.
+        self.vfs.hydrate(path, &bytes)?;
+        self.local_verified(content_id)?
+            .ok_or_else(|| self.hydrating_error())
     }
 
     fn data(&mut self, ino: u64) -> Result<Vec<u8>, VfsError> {
@@ -323,60 +638,85 @@ impl State {
             .get(&ino)
             .cloned()
             .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
-        match self.vfs.get(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(VfsError::NotHydrated(_)) if self.hydrator.is_some() => {
-                let hydrator = self.hydrator.clone().expect("checked");
-                self.vfs.get_or_hydrate(&path, hydrator.as_ref())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Bytes for one `read` request, bounded exactly as the kernel asked.
-    ///
-    /// The callback must be correct for partial reads, a size past EOF and a
-    /// zero-length read; returning the whole file for one page is a different
-    /// contract and hides truncation. A placeholder with no hydrator is an
-    /// explicit EIO, never an empty successful read.
-    fn read_at(&mut self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
-        let bytes = self.data(ino).map_err(|error| errno(&error))?;
-        let start = (offset as usize).min(bytes.len());
-        let end = start.saturating_add(size as usize).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
-    }
-
-    /// POSIX rename over an existing file: keep the target path and its
-    /// history, write the source bytes as a new target version, then remove the
-    /// source. Native editors and `os.replace` use this for atomic-save-style
-    /// updates; returning EEXIST here breaks every such save.
-    fn replace_file(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
-        let source = self
+        let entry = self
             .vfs
-            .file(from)?
-            .ok_or_else(|| VfsError::NotFound(from.into()))?;
-        let bytes = self.vfs.get(from)?;
-        self.vfs.put(to, &bytes, &source.media_type, Expect::Any)?;
-        self.vfs.remove(from)?;
-        self.forget(from);
-        Ok(())
+            .file(&path)?
+            .ok_or_else(|| VfsError::NotFound(path.clone()))?;
+        self.content_for(&path, &entry.content_id, entry.size)
     }
 
-    fn write_back(&mut self, ino: u64) -> Result<(), VfsError> {
-        let Some(bytes) = self.pending.remove(&ino) else {
-            return Ok(());
+    fn pinned_read(
+        &mut self,
+        handle: &OpenHandle,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, Errno> {
+        if let Some(bytes) = self.pending.get(&handle.ino) {
+            return Ok(slice_range(bytes, offset, size));
+        }
+        let Some(content_id) = handle.content_id.clone() else {
+            return Err(Errno::EIO);
         };
-        let path = self
-            .paths
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
-        self.vfs
-            .put(&path, &bytes, "application/octet-stream", Expect::Any)?;
-        Ok(())
+        let entry = self.vfs.file(&handle.path).ok().flatten();
+        let size_hint = entry
+            .as_ref()
+            .filter(|entry| entry.content_id == content_id)
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        if let Some(bytes) = self
+            .local_range(&content_id, offset, size)
+            .map_err(|error| errno(&error))?
+        {
+            return Ok(bytes);
+        }
+        let bytes = self
+            .content_for(&handle.path, &content_id, size_hint)
+            .map_err(|error| errno(&error))?;
+        Ok(slice_range(&bytes, offset, size))
     }
 
-    fn direct_children(&self, prefix: &str) -> Vec<(String, bool)> {
+    /// Invalidate only the directories named by the durable change cursor.
+    ///
+    /// The cursor is the VFS change feed, not a global epoch. Missing the feed is
+    /// bounded by `CHILD_CACHE_TTL`; a busy or failed feed clears the cache
+    /// rather than serving a stale directory forever.
+    fn reconcile_children(&mut self) {
+        if self.change_checked.elapsed() < CHILD_CACHE_TTL {
+            return;
+        }
+        self.change_checked = Instant::now();
+        let Ok(latest) = self.vfs.latest_change_id() else {
+            self.children_cache.clear();
+            return;
+        };
+        if latest == self.change_cursor {
+            return;
+        }
+        let Ok(changes) = self.vfs.changes(self.change_cursor, "", "", 4096) else {
+            self.children_cache.clear();
+            return;
+        };
+        if changes.len() >= 4096 {
+            // Do not replay an unbounded backlog on a metadata request. The
+            // namespace is still authoritative; only the readdir cache is lost.
+            self.children_cache.clear();
+        } else {
+            for change in changes {
+                let parent = parent_path(&change.path).unwrap_or_default();
+                self.children_cache.remove(&parent);
+                self.children_cache.remove(&change.path);
+            }
+        }
+        self.change_cursor = latest;
+    }
+
+    fn direct_children(&mut self, prefix: &str) -> Vec<(String, bool)> {
+        self.reconcile_children();
+        if let Some((at, children)) = self.children_cache.get(prefix)
+            && at.elapsed() < CHILD_CACHE_TTL
+        {
+            return children.clone();
+        }
         let entries = self.vfs.list(prefix).unwrap_or_default();
         let mut children = HashMap::<String, bool>::new();
         for entry in entries {
@@ -397,7 +737,94 @@ impl State {
         }
         let mut children: Vec<_> = children.into_iter().collect();
         children.sort();
+        self.children_cache
+            .insert(prefix.to_string(), (Instant::now(), children.clone()));
         children
+    }
+
+    /// Bytes for one `read` request, bounded exactly as the kernel asked.
+    ///
+    /// The callback must be correct for partial reads, a size past EOF and a
+    /// zero-length read; returning the whole file for one page is a different
+    /// contract and hides truncation. A placeholder with no hydrator is an
+    /// explicit EIO, never an empty successful read.
+    #[cfg(test)]
+    fn read_at(&mut self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+        let bytes = self.data(ino).map_err(|error| errno(&error))?;
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(size as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    /// POSIX rename over an existing file: keep the target path and its
+    /// history, write the source bytes as a new target version, then remove the
+    /// source. Native editors and `os.replace` use this for atomic-save-style
+    /// updates; returning EEXIST here breaks every such save.
+    fn replace_file(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        let source = self
+            .vfs
+            .file(from)?
+            .ok_or_else(|| VfsError::NotFound(from.into()))?;
+        let bytes = self.vfs.get(from)?;
+        self.vfs.put(to, &bytes, &source.media_type, Expect::Any)?;
+        self.vfs.remove(from)?;
+        self.forget(from);
+        // Keep the target addressable after the source inode is forgotten. A
+        // kernel dentry may be invalidated by the rename, and a missing path
+        // mapping would turn the next lookup into a transient ENOENT.
+        self.ino_for(to, false);
+        self.invalidate_children();
+        Ok(())
+    }
+
+    /// Apply one write to the open handle after re-checking its authority.
+    ///
+    /// Authorization is not an open-time property. A writable descriptor can
+    /// outlive the grant that opened it, so every write gets the same path
+    /// decision a fresh open would get.
+    fn write_at(&mut self, handle: &OpenHandle, offset: u64, data: &[u8]) -> Result<(), VfsError> {
+        if !handle.writable {
+            return Err(VfsError::AccessDenied {
+                resource: handle.path.clone(),
+                reason: "handle is not writable".into(),
+            });
+        }
+        self.authorize_path(&handle.path, Operation::Write)?;
+        let mut bytes = self
+            .pending
+            .remove(&handle.ino)
+            .unwrap_or_else(|| self.data(handle.ino).unwrap_or_default());
+        let start = offset as usize;
+        if start > bytes.len() {
+            bytes.resize(start, 0);
+        }
+        let end = start.saturating_add(data.len());
+        if end > bytes.len() {
+            bytes.resize(end, 0);
+        }
+        bytes[start..end].copy_from_slice(data);
+        self.pending.insert(handle.ino, bytes);
+        Ok(())
+    }
+
+    /// Commit the buffered version after re-checking authority.
+    ///
+    /// `flush` does not consume the buffer; `fsync` and `release` do. The
+    /// decision is made before the buffer is removed, so a denied commit leaves
+    /// the local bytes intact for the caller to recover.
+    fn write_back(&mut self, ino: u64) -> Result<(), VfsError> {
+        let path = self
+            .paths
+            .get(&ino)
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+        self.authorize_path(&path, Operation::Write)?;
+        let Some(bytes) = self.pending.remove(&ino) else {
+            return Ok(());
+        };
+        self.vfs
+            .put(&path, &bytes, "application/octet-stream", Expect::Any)?;
+        Ok(())
     }
 }
 
@@ -406,9 +833,19 @@ struct FungosFs {
 }
 
 impl FungosFs {
-    fn new(vfs: Vfs, hydrator: Option<Arc<UnibusHydrator>>) -> Self {
+    fn new_with_auth(
+        vfs: Vfs,
+        hydrator: Option<Arc<UnibusHydrator>>,
+        auth_context: AccessContext,
+        authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
+    ) -> Self {
         Self {
-            state: Mutex::new(State::new(vfs, hydrator)),
+            state: Mutex::new(State::new_with_auth(
+                vfs,
+                hydrator,
+                auth_context,
+                authorizer,
+            )),
         }
     }
 
@@ -446,6 +883,7 @@ fn errno(error: &VfsError) -> Errno {
         VfsError::NotFound(_) => Errno::ENOENT,
         VfsError::NotHydrated(_) | VfsError::Transport(_) => Errno::EIO,
         VfsError::ReadOnly => Errno::EROFS,
+        VfsError::AccessDenied { .. } => Errno::EACCES,
         VfsError::InvalidPath(_) => Errno::EINVAL,
         VfsError::Config(_) => Errno::EINVAL,
         // No content store to resolve is the same class as missing
@@ -502,6 +940,10 @@ impl Filesystem for FungosFs {
             return;
         }
         let path = join_path(&parent_path, &name);
+        if let Err(error) = state.authorize_path(&path, Operation::Read) {
+            reply.error(errno(&error));
+            return;
+        }
         if let Some(entry) = state.entry(&path) {
             let ino = state.ino_for(&path, false);
             reply.entry(
@@ -556,6 +998,10 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Err(error) = state.authorize_path(&path, Operation::Read) {
+            reply.error(errno(&error));
+            return;
+        }
         if state.is_dir(ino.0) {
             reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true, 0));
             return;
@@ -648,6 +1094,15 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        let operation = if flags.0 & libc::O_ACCMODE == libc::O_RDONLY {
+            Operation::Read
+        } else {
+            Operation::Write
+        };
+        if let Err(error) = state.authorize_path(&path, operation) {
+            reply.error(errno(&error));
+            return;
+        }
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
             if state.vfs.role() == NodeRole::Cache {
                 reply.error(Errno::EROFS);
@@ -660,20 +1115,26 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         }
-        reply.opened(state.handle(), FopenFlags::empty());
+        match state.open_handle(ino.0, flags.0 & libc::O_ACCMODE != libc::O_RDONLY) {
+            Ok(handle) => reply.opened(handle, FopenFlags::empty()),
+            Err(error) => reply.error(errno(&error)),
+        }
     }
 
     /// Directories need an issued handle too, because the kernel passes it back
     /// to `readdir` and `releasedir` — which is where the generation check lands.
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let Ok(state) = self.state.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             reply.error(Errno::EIO);
             return;
         };
         match state.path_for(ino.0) {
             None => reply.error(Errno::ENOENT),
             Some(_) if !state.is_dir(ino.0) => reply.error(Errno::ENOTDIR),
-            Some(_) => reply.opened(state.handle(), FopenFlags::empty()),
+            Some(_) => match state.open_dir_handle(ino.0) {
+                Ok(handle) => reply.opened(handle, FopenFlags::empty()),
+                Err(error) => reply.error(errno(&error)),
+            },
         }
     }
 
@@ -692,11 +1153,14 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        if let Err(error) = state.accept(fh) {
-            reply.error(error);
-            return;
-        }
-        match state.read_at(ino.0, offset, size) {
+        let handle = match state.accept_for(fh, ino.0) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        match state.pinned_read(&handle, offset, size) {
             Ok(bytes) => reply.data(&bytes),
             Err(error) => reply.error(error),
         }
@@ -718,25 +1182,21 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        if let Err(error) = state.accept(fh) {
-            reply.error(error);
+        let handle = match state.accept_for(fh, ino.0) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        if !handle.writable {
+            reply.error(Errno::EACCES);
             return;
         }
-        let mut bytes = state
-            .pending
-            .remove(&ino.0)
-            .unwrap_or_else(|| state.data(ino.0).unwrap_or_default());
-        let start = offset as usize;
-        if start > bytes.len() {
-            bytes.resize(start, 0);
+        match state.write_at(&handle, offset, data) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(error) => reply.error(errno(&error)),
         }
-        let end = start.saturating_add(data.len());
-        if end > bytes.len() {
-            bytes.resize(end, 0);
-        }
-        bytes[start..end].copy_from_slice(data);
-        state.pending.insert(ino.0, bytes);
-        reply.written(data.len() as u32);
     }
 
     fn flush(
@@ -751,9 +1211,48 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        match state.accept(fh) {
+        let handle = match state.accept(fh) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        if handle.writable
+            && let Err(error) = state.authorize_path(&handle.path, Operation::Write)
+        {
+            reply.error(errno(&error));
+            return;
+        }
+        reply.ok()
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            reply.error(Errno::EIO);
+            return;
+        };
+        let handle = match state.accept(fh) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        if !handle.writable {
+            reply.error(Errno::EACCES);
+            return;
+        }
+        match state.write_back(handle.ino) {
             Ok(()) => reply.ok(),
-            Err(error) => reply.error(error),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 
@@ -771,12 +1270,19 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        if let Err(error) = state.accept(fh) {
-            reply.error(error);
-            return;
-        }
-        match state.write_back(ino.0) {
-            Ok(()) => reply.ok(),
+        let handle = match state.accept_for(fh, ino.0) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        match state.write_back(handle.ino) {
+            Ok(()) => {
+                state.release_handle(fh);
+                state.invalidate_children();
+                reply.ok()
+            }
             Err(error) => reply.error(errno(&error)),
         }
     }
@@ -801,6 +1307,10 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Err(error) = state.authorize_path(&path, Operation::List) {
+            reply.error(errno(&error));
+            return;
+        }
         let parent_ino = parent_path(&path)
             .map(|parent| state.ino_for(&parent, true))
             .unwrap_or(ROOT);
@@ -848,16 +1358,27 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         // Buffer the new file instead of writing an empty version now. `release`
         // flushes once, so a file that is created and written lands as a single
         // version instead of an empty v1 followed by the real v2.
         let ino = state.ino_for(&path, false);
         state.pending.insert(ino, Vec::new());
+        let handle = match state.open_handle(ino, true) {
+            Ok(handle) => handle,
+            Err(error) => {
+                reply.error(errno(&error));
+                return;
+            }
+        };
         reply.created(
             &ttl(),
             &FungosFs::attr(ino, 0, false, now_ms()),
             generation_attr(state.generation),
-            state.handle(),
+            handle,
             FopenFlags::empty(),
         );
     }
@@ -872,6 +1393,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Delete) {
+            reply.error(errno(&error));
+            return;
+        }
         // A file that exists only in the write buffer — created but not yet
         // released — has no namespace entry to remove; dropping the buffer is the
         // whole deletion. Falling through to `remove` reported ENOENT for a file
@@ -907,6 +1432,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         match state.vfs.mkdir(&path) {
             Ok(()) => {
                 let ino = state.ino_for(&path, true);
@@ -930,6 +1459,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Delete) {
+            reply.error(errno(&error));
+            return;
+        }
         match state.vfs.rmdir(&path) {
             Ok(()) => {
                 state.forget(&path);
@@ -964,6 +1497,10 @@ impl Filesystem for FungosFs {
             return;
         };
         let path = join_path(&parent_path, &name.to_string_lossy());
+        if let Err(error) = state.authorize_path(&path, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         if state.entry(&path).is_some() || state.vfs.is_directory(&path).unwrap_or(false) {
             reply.error(Errno::EEXIST);
             return;
@@ -1014,6 +1551,14 @@ impl Filesystem for FungosFs {
         };
         let from = join_path(&parent_path, &name.to_string_lossy());
         let to = join_path(&new_parent_path, &newname.to_string_lossy());
+        if let Err(error) = state.authorize_path(&from, Operation::Delete) {
+            reply.error(errno(&error));
+            return;
+        }
+        if let Err(error) = state.authorize_path(&to, Operation::Write) {
+            reply.error(errno(&error));
+            return;
+        }
         // `Vfs::rename` moves one namespace entry, so directories are not
         // renamable yet; say so instead of failing as if the source vanished.
         if state.vfs.is_directory(&from).unwrap_or(false) {
@@ -1057,6 +1602,8 @@ impl Filesystem for FungosFs {
         match state.vfs.rename(&from, &to) {
             Ok(_) => {
                 state.forget(&from);
+                state.ino_for(&to, false);
+                state.invalidate_children();
                 reply.ok();
             }
             Err(error) => reply.error(errno(&error)),
@@ -1152,8 +1699,8 @@ mod tests {
     #[test]
     fn a_handle_from_before_a_reopen_is_rejected_after_it() {
         let temp = tempfile::tempdir().unwrap();
-        let departs = mount(temp.path());
-        let stale = departs.handle();
+        let mut departs = mount(temp.path());
+        let stale = departs.open_dir_handle(ROOT).unwrap();
         drop(departs);
 
         let restarted = mount(temp.path());
@@ -1169,19 +1716,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         drop(mount(temp.path()));
 
-        let restarted = mount(temp.path());
-        assert_eq!(restarted.accept(restarted.handle()), Ok(()));
+        let mut restarted = mount(temp.path());
+        let handle = restarted.open_dir_handle(ROOT).unwrap();
+        assert!(restarted.accept(handle).is_ok());
     }
 
     #[test]
     fn handles_from_different_generations_are_not_interchangeable() {
         let temp = tempfile::tempdir().unwrap();
-        let first = mount(temp.path());
-        let second = mount(temp.path());
+        let mut first = mount(temp.path());
+        let mut second = mount(temp.path());
 
-        assert_ne!(first.handle(), second.handle());
-        assert_eq!(first.accept(second.handle()), Err(Errno::ESTALE));
-        assert_eq!(second.accept(first.handle()), Err(Errno::ESTALE));
+        let first_handle = first.open_dir_handle(ROOT).unwrap();
+        let second_handle = second.open_dir_handle(ROOT).unwrap();
+        assert_eq!(first.accept(second_handle), Err(Errno::ESTALE));
+        assert_eq!(second.accept(first_handle), Err(Errno::ESTALE));
     }
 
     #[test]
@@ -1194,6 +1743,73 @@ mod tests {
         assert_eq!(generation_attr(first.generation).0, first.generation);
     }
 
+    #[derive(Clone)]
+    struct TestAuthorizer {
+        allow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tenant: String,
+    }
+
+    impl TestAuthorizer {
+        fn allowing(tenant: &str) -> Self {
+            Self {
+                allow: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                tenant: tenant.to_string(),
+            }
+        }
+    }
+
+    impl VfsAuthorizer for TestAuthorizer {
+        fn authorize_path(
+            &self,
+            request: &fungos_vfs::PathAccessRequest<'_>,
+        ) -> fungos_vfs::AccessDecision {
+            if self.allow.load(std::sync::atomic::Ordering::SeqCst)
+                && request.context.tenant.as_deref() == Some(self.tenant.as_str())
+            {
+                fungos_vfs::AccessDecision::allow("reader", "test")
+            } else {
+                fungos_vfs::AccessDecision::deny("test authority denied")
+            }
+        }
+
+        fn authorize_content(
+            &self,
+            request: &fungos_vfs::ContentAccessRequest<'_>,
+        ) -> fungos_vfs::AccessDecision {
+            if self.allow.load(std::sync::atomic::Ordering::SeqCst)
+                && request.context.tenant.as_deref() == Some(self.tenant.as_str())
+            {
+                fungos_vfs::AccessDecision::allow("reader", "test")
+            } else {
+                fungos_vfs::AccessDecision::deny("test authority denied")
+            }
+        }
+
+        fn authorize_snapshot(
+            &self,
+            _request: &fungos_vfs::SnapshotAccessRequest<'_>,
+        ) -> fungos_vfs::AccessDecision {
+            fungos_vfs::AccessDecision::deny("snapshot not used by this test")
+        }
+    }
+
+    fn state_with_auth(
+        bytes: &[u8],
+        tenant: &str,
+        authorizer: TestAuthorizer,
+    ) -> (tempfile::TempDir, State, u64, AccessContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("doc.md", bytes, "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let context = AccessContext::remote("alice", tenant, vfs.namespace());
+        let state = State::new_with_auth(vfs, None, context.clone(), Arc::new(authorizer));
+        let ino = state.inodes.get("doc.md").copied().unwrap();
+        (temp, state, ino, context)
+    }
+
     fn state_with_file(bytes: &[u8]) -> (tempfile::TempDir, State, u64) {
         let temp = tempfile::tempdir().unwrap();
         let mut vfs =
@@ -1204,6 +1820,30 @@ mod tests {
         let mut state = State::new(vfs, None);
         let ino = state.ino_for("doc.md", false);
         (temp, state, ino)
+    }
+
+    #[test]
+    fn atomic_replace_keeps_the_target_addressable_for_an_immediate_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("target.md", b"old", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.put("target.md.tmp", b"new", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let target_ino = state.ino_for("target.md", false);
+
+        state.replace_file("target.md.tmp", "target.md").unwrap();
+
+        assert_eq!(
+            state.entry("target.md").unwrap().content_id,
+            ContentId::from_bytes(b"new")
+        );
+        assert_eq!(state.ino_for("target.md", false), target_ino);
+        assert!(state.paths.contains_key(&target_ino));
+        assert_eq!(state.data(target_ino).unwrap(), b"new");
     }
 
     #[test]
@@ -1234,6 +1874,175 @@ mod tests {
             first.mtime,
             UNIX_EPOCH + Duration::from_millis(entry.updated_at_ms as u64)
         );
+    }
+
+    #[test]
+    fn an_open_handle_keeps_the_version_it_opened() {
+        let (_temp, mut state, ino) = state_with_file(b"old");
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert_eq!(pinned.version, 1);
+        state
+            .vfs
+            .put("doc.md", b"new", "text/markdown", Expect::Any)
+            .unwrap();
+
+        assert_eq!(state.pinned_read(&pinned, 0, 3).unwrap(), b"old");
+        assert_eq!(state.data(ino).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_verified_identity_reads_ranges_without_trusting_a_later_corruption() {
+        let (temp, mut state, ino) = state_with_file(b"abcdefghij");
+        let entry = state.vfs.file("doc.md").unwrap().unwrap();
+        assert_eq!(
+            state.local_range(&entry.content_id, 2, 4).unwrap(),
+            Some(b"cdef".to_vec())
+        );
+
+        let hex = entry.content_id.hex();
+        let blob = temp
+            .path()
+            .join("cas")
+            .join("objects")
+            .join(&hex[..2])
+            .join(hex);
+        std::fs::write(&blob, b"corrupt!!!").unwrap();
+        assert!(
+            state
+                .local_range(&entry.content_id, 0, 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.open_handle(ino, false).is_ok());
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_local_object_is_not_a_verified_hit() {
+        let (temp, mut state, ino) = state_with_file(b"verified");
+        let entry = state.vfs.file("doc.md").unwrap().unwrap();
+        let hex = entry.content_id.hex();
+        let blob = temp
+            .path()
+            .join("cas")
+            .join("objects")
+            .join(&hex[..2])
+            .join(hex);
+        std::fs::remove_file(&blob).unwrap();
+
+        assert!(state.local_verified(&entry.content_id).unwrap().is_none());
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert!(state.pinned_read(&pinned, 0, 1).is_err());
+    }
+
+    #[test]
+    fn readdir_cache_is_invalidated_from_the_change_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("dir/a", b"a", "text/plain", Expect::Any).unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+
+        assert_eq!(state.direct_children("dir"), vec![("a".to_string(), false)]);
+        state
+            .vfs
+            .put("dir/b", b"b", "text/plain", Expect::Any)
+            .unwrap();
+        state.change_checked = Instant::now() - CHILD_CACHE_TTL - Duration::from_secs(1);
+        assert_eq!(
+            state.direct_children("dir"),
+            vec![("a".to_string(), false), ("b".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn cached_open_handle_is_denied_immediately_after_revocation() {
+        let auth = TestAuthorizer::allowing("tenant-a");
+        let (_temp, mut state, ino, _context) =
+            state_with_auth(b"cached bytes", "tenant-a", auth.clone());
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert_eq!(state.pinned_read(&pinned, 0, 6).unwrap(), b"cached");
+        auth.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(state.pinned_read(&pinned, 0, 6), Err(Errno::EACCES));
+        assert!(
+            state
+                .local_verified(&ContentId::from_bytes(b"cached bytes"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn writable_handle_is_reauthorized_on_write_and_commit() {
+        let auth = TestAuthorizer::allowing("tenant-a");
+        let (_temp, mut state, ino, _context) =
+            state_with_auth(b"before", "tenant-a", auth.clone());
+        let fh = state.open_handle(ino, true).unwrap();
+        let handle = state.accept(fh).unwrap().clone();
+        auth.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            state.write_at(&handle, 0, b"evil"),
+            Err(VfsError::AccessDenied { .. })
+        ));
+        assert!(
+            !state.pending.contains_key(&ino),
+            "denied write left a buffer"
+        );
+
+        auth.allow.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.write_at(&handle, 0, b"after").unwrap();
+        auth.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            state.write_back(ino),
+            Err(VfsError::AccessDenied { .. })
+        ));
+        assert!(
+            state.pending.contains_key(&ino),
+            "denied commit lost the edit"
+        );
+        assert_eq!(
+            state.vfs.get("doc.md").unwrap(),
+            b"before",
+            "denied commit changed the stored bytes"
+        );
+    }
+
+    #[test]
+    fn guessed_cid_and_tenant_mismatch_are_denied_before_cache() {
+        let auth = TestAuthorizer::allowing("tenant-a");
+        let (_temp, state, _ino, _context) =
+            state_with_auth(b"named bytes", "tenant-a", auth.clone());
+        let guessed = ContentId::from_bytes(b"not named in this namespace");
+        assert!(matches!(
+            state.authorize_content(&guessed),
+            Err(VfsError::AccessDenied { .. })
+        ));
+
+        let mismatch = TestAuthorizer::allowing("tenant-a");
+        let (_temp2, state2, _ino2, _context2) =
+            state_with_auth(b"tenant bytes", "tenant-b", mismatch);
+        assert!(matches!(
+            state2.authorize_content(&ContentId::from_bytes(b"tenant bytes")),
+            Err(VfsError::AccessDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn offline_or_missing_authority_is_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("doc.md", b"offline bytes", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let context = AccessContext::remote("alice", "tenant-a", vfs.namespace());
+        let mut state = State::new_with_auth(vfs, None, context, Arc::new(DenyAllAuthorizer));
+        let ino = state.inodes.get("doc.md").copied().unwrap();
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert_eq!(state.pinned_read(&pinned, 0, 1), Err(Errno::EACCES));
     }
 
     #[test]
