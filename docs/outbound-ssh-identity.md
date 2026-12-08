@@ -148,3 +148,96 @@ forward the whole agent to an untrusted host.
 This is a roadmap note for the canonical identity/access epic and its
 dependency-linked child task. Implementation requires a separate accepted
 design and explicit authorization.
+
+## Warpgate reference (optional third-party gateway)
+
+Founder-approved research/UX reference and potential future optional Spore Store
+package. This is not an installation, fork, public deployment, credential
+integration, or implementation authorization. The canonical identity/access
+child remains **`mycelium-c227`**; Spore inventory remains existing
+`mycelium-g5c6` / `mycelium-cpci` work, not a new registry.
+
+### Upstream verified 2026-12-08
+
+- Repository: `https://github.com/warp-tech/warpgate`
+- License: **Apache-2.0** (GitHub API and upstream `LICENSE`)
+- Default branch: `main`; current main commit
+  `d6fa05fe69bb81ceef21ec3b042e0a3fad0f596c`
+  (2026-12-03T22:18:20Z).
+- Latest release: **v0.31.1**, published 2026-12-01T17:13:34Z,
+  not draft/prerelease.
+- Release artifacts verified:
+  - `warpgate-v0.31.1-x86_64-linux` — 168,161,144 bytes,
+    sha256 `ac0782021124588a96e817b77539b56df23630bf81ee20ebae4e99152a0f4032`;
+  - `warpgate-v0.31.1-arm64-linux` — 160,216,016 bytes,
+    sha256 `de527d54091a9e6795c01bdf8101a37f5c0b6474d9de24742eb2ae2f54a30938`;
+  - matching CycloneDX SBOMs:
+    x86_64 sha256 `b030ad0acf29040cb9dd6d682f94d4df4e98d8725af4436cbb0182c9a0dfae36`,
+    arm64 sha256 `2134b1b783d8dd1cd9b186bf22e5bd01c9d2e806fef3884c071482078585f24a`.
+- Documentation endpoints responded HTTP 200: `/`, `/docs/`, `/sso/`,
+  `/tickets/`, `/login-protection/`.
+- No release `.sig` asset was observed in the release listing; do not claim
+  signed-binary provenance. Pin the exact artifact digest and SBOM, and require
+  an independent update/rollback acceptance before packaging.
+
+### Verified capabilities
+
+From the upstream README and workspace `Cargo.toml`, the current project
+describes and contains protocol crates for:
+
+- SSH (`warpgate-protocol-ssh`);
+- HTTPS (`warpgate-protocol-http`);
+- Kubernetes (`warpgate-protocol-kubernetes`);
+- MySQL and PostgreSQL (`warpgate-protocol-mysql`,
+  `warpgate-protocol-postgres`);
+- RDP and VNC (`warpgate-protocol-rdp`, `warpgate-protocol-vnc`);
+- SSO, OIDC/TOTP, tickets, login protection, session viewing/recording and a
+  built-in admin web UI.
+
+Treat these as upstream product claims and crate presence, not verified
+Mycelium interoperability. Only isolated install/health/uninstall acceptance
+can promote a package capability.
+
+### Compatibility and authority boundaries
+
+Native Mycelium SSH, Geode, Frontdoor, Palisade, discovery and Canvas remain
+the authority for identity, grants, routing, policy and presentation.
+Warpgate would be an **optional outbound gateway/UX reference**, never a
+parallel identity authority, ACL authority, or default public listener.
+
+- Host authentication, Git SSH authentication and commit signing remain
+  distinct; a gateway session does not collapse them.
+- Warpgate private listeners/SSO/ACL must be explicit, owner-configured, and
+  fail closed. No default public listener or blanket exposure.
+- Any Warpgate credential must be an explicit Geode `geode://` reference or
+  existing authorized custody. Do not copy SSH keys, provider tokens, or CA
+  material into Warpgate config, VFS, a recipe, or a new registry.
+- External target discovery is a projection only; it must not become a second
+  inventory authority.
+- Session recording/audit requires explicit consent, retention policy,
+  access control, and deletion/export semantics. No implicit recording.
+- Existing native discovery/Canvas/Frontdoor/Palisade authority is unchanged.
+- Update/rollback must pin upstream artifact digest and SBOM, retain the prior
+  artifact, and pass health/rollback acceptance before replacement.
+
+### Delivery gates
+
+Reference first; package only after the existing five-node VFS ring, OTA,
+UID/GID and managed-SSH acceptance gates pass. A draft Spore Store catalog
+recipe is blocked until an isolated install/health/uninstall test proves:
+
+- exact artifact digest/SBOM and Apache-2.0 attribution;
+- private loopback/owner listener only;
+- SSO/ACL/Geode-reference configuration with no copied secrets;
+- SSH, HTTPS, database, Kubernetes, RDP/VNC capability claims match the tested
+  build;
+- recording consent/retention and discovery projection are bounded;
+- uninstall/rollback leaves no listener, credential, account, or authority
+  residue.
+
+Until then the recipe is a blocked draft, not an installable package.
+
+Catalog-owner coordination: `4ae94824` (gitmycd/Projects) and `49ec3344`
+(inventory/catalog). Existing catalog task:
+`mycelium-gitmyc-catalog-20261208`; existing Spore inventory:
+`mycelium-g5c6` / `mycelium-cpci`. No new catalog or inventory authority.
