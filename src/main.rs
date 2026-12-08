@@ -12,8 +12,8 @@ use fungos_vfs::{
     Expect, NodeRole, PathPolicy, RecordOptions, ReplicaConfig, ReplicaSpec, SourceMode,
     SyncServer, Transcript, Vfs, attach_project, checkout, export_dir, import_pi,
     import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc, materialize,
-    migrate_storage_with_cas, pull_over_quic, pull_over_ssh, record, request_pull, to_markdown,
-    to_operator, worktree_changes, worktrees,
+    migrate_storage_with_cas, pull_over_quic_with, pull_over_ssh, record, request_pull,
+    to_markdown, to_operator, worktree_changes, worktrees,
 };
 
 #[derive(Parser)]
@@ -819,7 +819,13 @@ fn run() -> anyhow::Result<()> {
                         let fingerprint = fingerprint.ok_or_else(|| {
                             anyhow::anyhow!("sync pull --quic needs --fingerprint")
                         })?;
-                        pull_over_quic(&mut vfs, &endpoint, &fingerprint, limit)?
+                        pull_over_quic_with(
+                            &mut vfs,
+                            &endpoint,
+                            &fingerprint,
+                            limit,
+                            content != "none",
+                        )?
                     }
                     None => {
                         let remote =

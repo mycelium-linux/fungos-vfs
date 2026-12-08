@@ -52,7 +52,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{ContentId, Hlc, SyncOpKind, Vfs, VfsError, normalize_path, vfs::now_ms};
+use crate::{ContentId, Hlc, Hydration, SyncOpKind, Vfs, VfsError, normalize_path, vfs::now_ms};
 
 /// Attribution for versions that arrived as wholesale state rather than as an
 /// authored op. A snapshot does not say who wrote each path, and inventing an
@@ -308,6 +308,10 @@ pub struct SnapshotEntry {
     /// bytes imply: a snapshot that dropped it would silently retype every
     /// file it restored.
     pub media_type: Option<String>,
+    /// The size the sender holds. A metadata-only snapshot has no bytes to
+    /// measure, so the receiver still gets the size it will later fetch.
+    #[serde(default)]
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,7 +572,7 @@ impl Vfs {
         }
         let mut outcomes = Vec::with_capacity(response.ops.len());
         if let Some(snapshot) = &response.snapshot {
-            self.apply_snapshot_with(snapshot, &blobs)?;
+            self.apply_snapshot_with(snapshot, &blobs, placeholders)?;
             outcomes.push(ApplyOutcome::Snapshot);
         }
         for op in &response.ops {
@@ -1040,13 +1044,14 @@ impl Vfs {
         let mut entries = Vec::new();
         let mut statement = self
             .db
-            .prepare("SELECT path, content_id, media_type FROM files ORDER BY path")?;
+            .prepare("SELECT path, content_id, media_type, size FROM files ORDER BY path")?;
         let rows = statement.query_map([], |row| {
             Ok(SnapshotEntry {
                 path: row.get(0)?,
                 kind: SnapshotKind::File,
                 content_id: Some(ContentId(row.get(1)?)),
                 media_type: Some(row.get(2)?),
+                size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
             })
         })?;
         for row in rows {
@@ -1061,6 +1066,7 @@ impl Vfs {
                 kind: SnapshotKind::Directory,
                 content_id: None,
                 media_type: None,
+                size: 0,
             })
         })?;
         for row in rows {
@@ -1086,13 +1092,14 @@ impl Vfs {
         for blob in content {
             blobs.insert(blob.id.clone(), blob.decode()?);
         }
-        self.apply_snapshot_with(snapshot, &blobs)
+        self.apply_snapshot_with(snapshot, &blobs, false)
     }
 
     fn apply_snapshot_with(
         &mut self,
         snapshot: &Snapshot,
         blobs: &BTreeMap<String, Vec<u8>>,
+        placeholders: bool,
     ) -> Result<(), VfsError> {
         // The refusal is checked before anything is written, which is the only
         // moment at which it is still a refusal rather than a repair.
@@ -1103,7 +1110,11 @@ impl Vfs {
                 .as_ref()
                 .and_then(|id| blobs.get(&id.to_string()))
                 .map(Vec::as_slice);
-            staging.stage(self, entry, content)?;
+            match content {
+                Some(bytes) => staging.stage(self, entry, Some(bytes))?,
+                None if placeholders => staging.stage_placeholder(self, entry)?,
+                None => staging.stage(self, entry, None)?,
+            }
         }
         staging.commit(self)
     }
@@ -1141,6 +1152,7 @@ struct StagedFile {
     content_id: ContentId,
     size: i64,
     media_type: String,
+    hydration: Hydration,
 }
 
 /// A snapshot's entries, staged as they arrive and committed in one step.
@@ -1211,6 +1223,36 @@ impl SnapshotStaging {
                         .media_type
                         .clone()
                         .unwrap_or_else(|| "application/octet-stream".to_string()),
+                    hydration: Hydration::Present,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage one metadata-only entry without a blob.
+    ///
+    /// The entry is still verified structurally (it must name content), but no
+    /// bytes are written to CAS. The namespace will say `placeholder`, which is
+    /// the fact a later `fetch` uses to hydrate it.
+    pub fn stage_placeholder(&mut self, _vfs: &Vfs, entry: &SnapshotEntry) -> Result<(), VfsError> {
+        let path = normalize_path(&entry.path)?;
+        match entry.kind {
+            SnapshotKind::Directory => self.directories.push(path),
+            SnapshotKind::File => {
+                let content_id = entry
+                    .content_id
+                    .clone()
+                    .ok_or_else(|| VfsError::InvalidContentId(path.clone()))?;
+                self.files.push(StagedFile {
+                    path,
+                    content_id,
+                    size: i64::try_from(entry.size).unwrap_or(i64::MAX),
+                    media_type: entry
+                        .media_type
+                        .clone()
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                    hydration: Hydration::Placeholder,
                 });
             }
         }
@@ -1250,7 +1292,12 @@ impl SnapshotStaging {
                 content_id,
                 size,
                 media_type,
+                hydration: _,
             } = file;
+            let hydration_name = match file.hydration {
+                Hydration::Present => "present",
+                Hydration::Placeholder => "placeholder",
+            };
             let existing: Option<(i64, String, String, String)> = tx
                 .query_row(
                     "SELECT version,content_id,media_type,hydration FROM files WHERE path=?1",
@@ -1263,18 +1310,18 @@ impl SnapshotStaging {
             if let Some((_, current_id, current_media, hydration)) = &existing
                 && current_id == &content_id.0
                 && current_media == media_type
-                && hydration == "present"
+                && (hydration == "present" || hydration == hydration_name)
             {
                 continue;
             }
             let version = existing.as_ref().map_or(1, |(version, ..)| version + 1);
             tx.execute(
                 "INSERT INTO files(path,content_id,size,media_type,version,hydration,pinned,updated_at_ms)
-                 VALUES(?1,?2,?3,?4,?5,'present',0,?6)
+                 VALUES(?1,?2,?3,?4,?5,?6,0,?7)
                  ON CONFLICT(path) DO UPDATE SET content_id=excluded.content_id,size=excluded.size,
-                   media_type=excluded.media_type,version=excluded.version,hydration='present',
+                   media_type=excluded.media_type,version=excluded.version,hydration=excluded.hydration,
                    updated_at_ms=excluded.updated_at_ms",
-                params![path, content_id.0, size, media_type, version, now],
+                params![path, content_id.0, size, media_type, version, hydration_name, now],
             )?;
             // The history has to say where the version came from, even when the
             // answer is "it arrived as state, with no author named".

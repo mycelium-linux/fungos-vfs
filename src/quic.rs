@@ -434,6 +434,21 @@ pub fn pull_over_quic(
     fingerprint: &str,
     limit: usize,
 ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
+    pull_over_quic_with(vfs, addr, fingerprint, limit, true)
+}
+
+/// The QUIC exchange with an explicit content policy.
+///
+/// `content = false` negotiates stream version 3. A peer that only speaks the
+/// legacy framed version refuses it, which is the safe failure: metadata-only
+/// must never silently become a content transfer.
+pub fn pull_over_quic_with(
+    vfs: &mut Vfs,
+    addr: &str,
+    fingerprint: &str,
+    limit: usize,
+    content: bool,
+) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
     pull(
         vfs,
         addr,
@@ -441,6 +456,7 @@ pub fn pull_over_quic(
         limit,
         stream::MAX_FRAME,
         MAX_ATTEMPTS,
+        content,
     )
 }
 
@@ -457,12 +473,13 @@ fn pull(
     limit: usize,
     max_frame: usize,
     max_attempts: u32,
+    content: bool,
 ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
     let target: SocketAddr = addr
         .parse()
         .map_err(|error| transport("connect", format!("{addr} is not host:port: {error}")))?;
     let runtime = runtime()?;
-    let mut client = PullClient::new(vfs.sync_cursor()?, limit);
+    let mut client = PullClient::with_content(vfs.sync_cursor()?, limit, content);
     let mut failure = None;
     for _ in 0..max_attempts {
         let result = runtime.block_on(async {
@@ -509,7 +526,7 @@ fn pull(
 mod tests {
     use super::*;
     use crate::stream::Cut;
-    use crate::{Expect, Hlc, NodeRole, Vfs};
+    use crate::{Expect, Hlc, Hydration, NodeRole, Vfs};
     use std::{
         path::Path,
         sync::{Arc, Mutex},
@@ -654,6 +671,31 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_quic_returns_placeholders_and_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = pair(dir.path());
+        a.put("notes/one.md", b"one", "text/markdown", Expect::Any)
+            .unwrap();
+
+        let peer = Peer::start(SyncServer::bind(LOOPBACK).unwrap(), a, 1);
+
+        let (outcomes, report) =
+            pull_over_quic_with(&mut b, &peer.endpoint(), &peer.fingerprint, 100, false).unwrap();
+        assert_eq!(outcomes, vec![ApplyOutcome::Snapshot]);
+        assert_eq!(report.content_bytes, 0);
+        assert_eq!(
+            b.file("notes/one.md").unwrap().unwrap().hydration,
+            Hydration::Placeholder
+        );
+        assert!(matches!(
+            b.get("notes/one.md"),
+            Err(VfsError::NotHydrated(_))
+        ));
+
+        assert!(peer.join().is_empty());
+    }
+
+    #[test]
     fn a_peer_behind_the_horizon_gets_a_snapshot_over_quic() {
         let dir = tempfile::tempdir().unwrap();
         let (mut a, mut b) = pair(dir.path());
@@ -782,6 +824,7 @@ mod tests {
             100,
             FRAME,
             MAX_ATTEMPTS,
+            true,
         )
         .unwrap();
         assert_eq!(outcomes, vec![ApplyOutcome::Snapshot]);
