@@ -90,20 +90,20 @@ traversal, distinct metadata reads, repeated root readdir, FUSE-process CPU,
 DB `rchar`, and network bytes (zero without a hydrator).
 
 Baseline `0635430`: `89eb463110e8f6b6f260a3fe64bc0ef195eb33a3d8eab965906b85f7b05ce20f`  
-Patched: `bc381cc85ae973617bea7d698abee3b6f1e9476d9a6b5144da18f8a0e2cb98d3`
+Patched: `156d2cb683a402b3ae99d66662a85d3adf1bd4ff476fd2c432963a63780a3d8f`
 
 ```text
 baseline:
 idle_2s fuse_cpu_ticks=0 db_rchar_delta=0
-find_cold=0.07s find_warm=0.07s
-stat1000_distinct elapsed=3.39s fuse_cpu_ticks=7 db_rchar_delta=52829
-readdir100_bulk elapsed=1.15s fuse_cpu_ticks=80 db_rchar_delta=32839
+find_cold=0.07s find_warm=0.06s
+stat1000_distinct elapsed=3.25s fuse_cpu_ticks=6 db_rchar_delta=52829
+readdir100_bulk elapsed=1.11s fuse_cpu_ticks=80 db_rchar_delta=32839
 
 patched:
 idle_2s fuse_cpu_ticks=0 db_rchar_delta=0
-find_cold=0.04s find_warm=0.01s
-stat1000_distinct elapsed=3.26s fuse_cpu_ticks=5 db_rchar_delta=52829
-readdir100_bulk elapsed=0.29s fuse_cpu_ticks=1 db_rchar_delta=32744
+find_cold=0.04s find_warm=0.00s
+stat1000_distinct elapsed=3.24s fuse_cpu_ticks=5 db_rchar_delta=52829
+readdir100_bulk elapsed=0.31s fuse_cpu_ticks=1 db_rchar_delta=32744
 ```
 
 The repeated root readdir improves from 80 to 1 FUSE CPU tick in 100 calls
