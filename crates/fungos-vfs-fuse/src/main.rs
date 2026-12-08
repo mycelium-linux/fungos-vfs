@@ -11,14 +11,12 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
-#[cfg(test)]
-use fungos_vfs::ContentId;
-use fungos_vfs::{Expect, NodeRole, Vfs, VfsError, normalize_path};
+use fungos_vfs::{ContentId, Expect, FileEntry, Hydrator, NodeRole, Vfs, VfsError, normalize_path};
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -105,6 +103,10 @@ struct Cli {
     mount: PathBuf,
     #[arg(long, value_enum, default_value_t = RoleArg::Full)]
     role: RoleArg,
+    /// Explicit shared content store. Naming it keeps a mount independent of
+    /// HOME/XDG_DATA_HOME and makes the pull-through CAS the one that is used.
+    #[arg(long)]
+    cas: Option<PathBuf>,
     /// Optional Unibus client config used to hydrate cache placeholders.
     #[arg(long)]
     unibus_config: Option<PathBuf>,
@@ -125,8 +127,11 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut vfs = Vfs::open_with_role(&cli.root, cli.role.into())
-        .with_context(|| format!("open VFS at {}", cli.root.display()))?;
+    let mut vfs = match &cli.cas {
+        Some(cas) => Vfs::open_with(&cli.root, cli.role.into(), Some(cas)),
+        None => Vfs::open_with_role(&cli.root, cli.role.into()),
+    }
+    .with_context(|| format!("open VFS at {}", cli.root.display()))?;
     // Claim this mount's generation before any handle is issued. Handles from a
     // previous mount carry a different one, so the kernel and NFS clients get
     // `ESTALE` and retry a lookup instead of silently reading another file.
@@ -171,6 +176,35 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One open file's immutable pin.
+///
+/// A path is mutable metadata. An open descriptor is not: it names the
+/// version/CID that was current when it was opened, so a rename, remote edit, or
+/// atomic replace cannot silently turn one descriptor's reads into another
+/// version's bytes.
+#[derive(Clone, Debug, PartialEq)]
+struct OpenHandle {
+    generation: u64,
+    ino: u64,
+    path: String,
+    content_id: Option<ContentId>,
+    version: u64,
+    writable: bool,
+}
+
+/// Directory results are bounded even if a peer advisory is missed.
+const CHILD_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn vfs_latest_change_id(vfs: &Vfs) -> i64 {
+    vfs.latest_change_id().unwrap_or(0)
+}
+
+fn slice_range(bytes: &[u8], offset: u64, size: u32) -> Vec<u8> {
+    let start = (offset as usize).min(bytes.len());
+    let end = start.saturating_add(size as usize).min(bytes.len());
+    bytes[start..end].to_vec()
+}
+
 struct State {
     vfs: Vfs,
     hydrator: Option<Arc<UnibusHydrator>>,
@@ -181,11 +215,20 @@ struct State {
     paths: HashMap<u64, String>,
     dirs: HashMap<String, bool>,
     pending: HashMap<u64, Vec<u8>>,
+    /// Per-open pins, not one mount-wide handle. A handle is removed on release.
+    handles: HashMap<u64, OpenHandle>,
+    next_handle: u64,
+    /// Direct-child results keyed by prefix. They are invalidated from the
+    /// durable VFS change feed, not rebuilt by a global namespace scan.
+    children_cache: HashMap<String, (Instant, Vec<(String, bool)>)>,
+    change_cursor: i64,
+    change_checked: Instant,
 }
 
 impl State {
     fn new(vfs: Vfs, hydrator: Option<Arc<UnibusHydrator>>) -> Self {
         let generation = vfs.generation();
+        let change_cursor = vfs_latest_change_id(&vfs);
         let mut state = Self {
             vfs,
             hydrator,
@@ -194,6 +237,11 @@ impl State {
             paths: HashMap::from([(ROOT, String::new())]),
             dirs: HashMap::from([(String::new(), true)]),
             pending: HashMap::new(),
+            handles: HashMap::new(),
+            next_handle: 1,
+            children_cache: HashMap::new(),
+            change_cursor,
+            change_checked: Instant::now(),
         };
         state.seed_namespace();
         state
@@ -257,27 +305,88 @@ impl State {
         self.paths.get(&ino).cloned()
     }
 
-    /// The file handle this mount issues for every open.
+    /// Issue a per-open handle and pin the current version/CID.
     ///
-    /// A FUSE handle is opaque to the kernel and comes back on every request
-    /// that carries one, which makes it the one place a generation can ride
-    /// along to the request that consumes it. Stamping the store generation
-    /// here is what separates a handle minted before a restart from one minted
-    /// after: the inode number alone cannot, because it is a hash of a path.
-    fn handle(&self) -> FileHandle {
-        FileHandle(self.generation)
+    /// The handle number is not the inode and not the store generation. It is a
+    /// distinct open-file token, so two descriptors can pin different versions
+    /// of the same path without either being reinterpreted after a replace.
+    fn open_handle(&mut self, ino: u64, writable: bool) -> Result<FileHandle, VfsError> {
+        let path = self
+            .paths
+            .get(&ino)
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+        let entry = self.vfs.file(&path)?;
+        let (content_id, version) = match &entry {
+            Some(entry) => (Some(entry.content_id.clone()), entry.version),
+            None if self.pending.contains_key(&ino) => (None, 0),
+            None => return Err(VfsError::NotFound(path)),
+        };
+        let token = self.generation.wrapping_shl(32) ^ self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        self.handles.insert(
+            token,
+            OpenHandle {
+                generation: self.generation,
+                ino,
+                path,
+                content_id,
+                version,
+                writable,
+            },
+        );
+        Ok(FileHandle(token))
     }
 
-    /// Reject a handle minted under a different store generation.
-    ///
-    /// `ESTALE` is the answer a client can act on: it forgets the handle, looks
-    /// the path up again, and continues against the current generation.
-    fn accept(&self, handle: FileHandle) -> Result<(), Errno> {
-        if handle == self.handle() {
-            Ok(())
-        } else {
-            Err(Errno::ESTALE)
-        }
+    /// Resolve a live handle, refusing a handle from an earlier mount.
+    fn accept(&self, handle: FileHandle) -> Result<&OpenHandle, Errno> {
+        self.handles
+            .get(&handle.0)
+            .filter(|open| open.generation == self.generation)
+            .ok_or(Errno::ESTALE)
+    }
+
+    fn release_handle(&mut self, handle: FileHandle) -> Option<OpenHandle> {
+        self.handles
+            .get(&handle.0)
+            .filter(|open| open.generation == self.generation)
+            .cloned()
+            .and_then(|open| self.handles.remove(&handle.0).map(|_| open))
+    }
+    fn open_dir_handle(&mut self, ino: u64) -> Result<FileHandle, VfsError> {
+        let path = self
+            .paths
+            .get(&ino)
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+        let token = self.generation.wrapping_shl(32) ^ self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        self.handles.insert(
+            token,
+            OpenHandle {
+                generation: self.generation,
+                ino,
+                path,
+                content_id: None,
+                version: 0,
+                writable: false,
+            },
+        );
+        Ok(FileHandle(token))
+    }
+
+    fn accept_for(&self, handle: FileHandle, ino: u64) -> Result<&OpenHandle, Errno> {
+        self.accept(handle).and_then(|open| {
+            if open.ino == ino {
+                Ok(open)
+            } else {
+                Err(Errno::ESTALE)
+            }
+        })
+    }
+
+    fn invalidate_children(&mut self) {
+        self.children_cache.clear();
     }
 
     fn is_dir(&self, ino: u64) -> bool {
@@ -310,8 +419,61 @@ impl State {
         }
     }
 
-    fn entry(&self, path: &str) -> Option<fungos_vfs::FileEntry> {
+    fn entry(&self, path: &str) -> Option<FileEntry> {
         self.vfs.file(path).ok().flatten()
+    }
+
+    /// A local CAS hit is only a hit after the bytes prove they are the CID.
+    ///
+    /// This is deliberately before the hydrator: an immutable local copy that
+    /// matches its digest costs no network, while a missing or corrupt copy is a
+    /// miss. A corrupt copy is not returned as a successful read.
+    fn local_verified(&self, content_id: &ContentId) -> Result<Option<Vec<u8>>, VfsError> {
+        match self.vfs.content(content_id) {
+            Ok(bytes) if ContentId::from_bytes(&bytes) == *content_id => Ok(Some(bytes)),
+            Ok(_) => Ok(None),
+            Err(VfsError::NotHydrated(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fetch and atomically publish a verified cold miss.
+    ///
+    /// `Vfs::hydrate` verifies the incoming bytes against the registered CID and
+    /// writes them through the shared CAS. The read returns only the verified
+    /// local copy, never unverified network bytes.
+    fn hydrating_error(&self) -> VfsError {
+        VfsError::NotHydrated("no local verified copy and no hydrator".into())
+    }
+
+    fn content_for(
+        &mut self,
+        path: &str,
+        content_id: &ContentId,
+        size: u64,
+    ) -> Result<Vec<u8>, VfsError> {
+        if let Some(bytes) = self
+            .pending
+            .get(&self.inodes.get(path).copied().unwrap_or(0))
+            .cloned()
+        {
+            return Ok(bytes);
+        }
+        if let Some(bytes) = self.local_verified(content_id)? {
+            return Ok(bytes);
+        }
+        let Some(hydrator) = self.hydrator.clone() else {
+            return Err(self.hydrating_error());
+        };
+        let bytes = hydrator.fetch(path, content_id, size)?;
+        if ContentId::from_bytes(&bytes) != *content_id {
+            return Err(VfsError::InvalidContentId(content_id.to_string()));
+        }
+        // Persist the verified bytes in the shared CAS and mark the namespace
+        // present. This is the pull-through cache, once per CID, not per read.
+        self.vfs.hydrate(path, &bytes)?;
+        self.local_verified(content_id)?
+            .ok_or_else(|| self.hydrating_error())
     }
 
     fn data(&mut self, ino: u64) -> Result<Vec<u8>, VfsError> {
@@ -323,14 +485,103 @@ impl State {
             .get(&ino)
             .cloned()
             .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
-        match self.vfs.get(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(VfsError::NotHydrated(_)) if self.hydrator.is_some() => {
-                let hydrator = self.hydrator.clone().expect("checked");
-                self.vfs.get_or_hydrate(&path, hydrator.as_ref())
-            }
-            Err(error) => Err(error),
+        let entry = self
+            .vfs
+            .file(&path)?
+            .ok_or_else(|| VfsError::NotFound(path.clone()))?;
+        self.content_for(&path, &entry.content_id, entry.size)
+    }
+
+    fn pinned_read(
+        &mut self,
+        handle: &OpenHandle,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, Errno> {
+        if let Some(bytes) = self.pending.get(&handle.ino) {
+            return Ok(slice_range(bytes, offset, size));
         }
+        let Some(content_id) = handle.content_id.clone() else {
+            return Err(Errno::EIO);
+        };
+        let entry = self.vfs.file(&handle.path).ok().flatten();
+        let size_hint = entry
+            .as_ref()
+            .filter(|entry| entry.content_id == content_id)
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        let bytes = self
+            .content_for(&handle.path, &content_id, size_hint)
+            .map_err(|error| errno(&error))?;
+        Ok(slice_range(&bytes, offset, size))
+    }
+
+    /// Invalidate only the directories named by the durable change cursor.
+    ///
+    /// The cursor is the VFS change feed, not a global epoch. Missing the feed is
+    /// bounded by `CHILD_CACHE_TTL`; a busy or failed feed clears the cache
+    /// rather than serving a stale directory forever.
+    fn reconcile_children(&mut self) {
+        if self.change_checked.elapsed() < CHILD_CACHE_TTL {
+            return;
+        }
+        self.change_checked = Instant::now();
+        let Ok(latest) = self.vfs.latest_change_id() else {
+            self.children_cache.clear();
+            return;
+        };
+        if latest == self.change_cursor {
+            return;
+        }
+        let Ok(changes) = self.vfs.changes(self.change_cursor, "", "", 4096) else {
+            self.children_cache.clear();
+            return;
+        };
+        if changes.len() >= 4096 {
+            // Do not replay an unbounded backlog on a metadata request. The
+            // namespace is still authoritative; only the readdir cache is lost.
+            self.children_cache.clear();
+        } else {
+            for change in changes {
+                if let Some(parent) = parent_path(&change.path) {
+                    self.children_cache.remove(&parent);
+                }
+                self.children_cache.remove(&change.path);
+            }
+        }
+        self.change_cursor = latest;
+    }
+
+    fn direct_children(&mut self, prefix: &str) -> Vec<(String, bool)> {
+        self.reconcile_children();
+        if let Some((at, children)) = self.children_cache.get(prefix) {
+            if at.elapsed() < CHILD_CACHE_TTL {
+                return children.clone();
+            }
+        }
+        let entries = self.vfs.list(prefix).unwrap_or_default();
+        let mut children = HashMap::<String, bool>::new();
+        for entry in entries {
+            let rest = if prefix.is_empty() {
+                entry.path.as_str()
+            } else {
+                entry.path.strip_prefix(prefix).unwrap_or(&entry.path)
+            };
+            let rest = rest.trim_start_matches('/');
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some((head, _)) = rest.split_once('/') {
+                children.insert(head.to_string(), true);
+            } else {
+                children.insert(rest.to_string(), false);
+            }
+        }
+        let mut children: Vec<_> = children.into_iter().collect();
+        children.sort();
+        self.children_cache
+            .insert(prefix.to_string(), (Instant::now(), children.clone()));
+        children
     }
 
     /// Bytes for one `read` request, bounded exactly as the kernel asked.
@@ -374,30 +625,6 @@ impl State {
         self.vfs
             .put(&path, &bytes, "application/octet-stream", Expect::Any)?;
         Ok(())
-    }
-
-    fn direct_children(&self, prefix: &str) -> Vec<(String, bool)> {
-        let entries = self.vfs.list(prefix).unwrap_or_default();
-        let mut children = HashMap::<String, bool>::new();
-        for entry in entries {
-            let rest = if prefix.is_empty() {
-                entry.path.as_str()
-            } else {
-                entry.path.strip_prefix(prefix).unwrap_or(&entry.path)
-            };
-            let rest = rest.trim_start_matches('/');
-            if rest.is_empty() {
-                continue;
-            }
-            if let Some((head, _)) = rest.split_once('/') {
-                children.insert(head.to_string(), true);
-            } else {
-                children.insert(rest.to_string(), false);
-            }
-        }
-        let mut children: Vec<_> = children.into_iter().collect();
-        children.sort();
-        children
     }
 }
 
@@ -660,20 +887,26 @@ impl Filesystem for FungosFs {
             reply.error(Errno::ENOENT);
             return;
         }
-        reply.opened(state.handle(), FopenFlags::empty());
+        match state.open_handle(ino.0, flags.0 & libc::O_ACCMODE != libc::O_RDONLY) {
+            Ok(handle) => reply.opened(handle, FopenFlags::empty()),
+            Err(error) => reply.error(errno(&error)),
+        }
     }
 
     /// Directories need an issued handle too, because the kernel passes it back
     /// to `readdir` and `releasedir` — which is where the generation check lands.
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let Ok(state) = self.state.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             reply.error(Errno::EIO);
             return;
         };
         match state.path_for(ino.0) {
             None => reply.error(Errno::ENOENT),
             Some(_) if !state.is_dir(ino.0) => reply.error(Errno::ENOTDIR),
-            Some(_) => reply.opened(state.handle(), FopenFlags::empty()),
+            Some(_) => match state.open_dir_handle(ino.0) {
+                Ok(handle) => reply.opened(handle, FopenFlags::empty()),
+                Err(error) => reply.error(errno(&error)),
+            },
         }
     }
 
@@ -692,11 +925,14 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        if let Err(error) = state.accept(fh) {
-            reply.error(error);
-            return;
-        }
-        match state.read_at(ino.0, offset, size) {
+        let handle = match state.accept_for(fh, ino.0) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        match state.pinned_read(&handle, offset, size) {
             Ok(bytes) => reply.data(&bytes),
             Err(error) => reply.error(error),
         }
@@ -718,14 +954,21 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        if let Err(error) = state.accept(fh) {
-            reply.error(error);
+        let handle = match state.accept_for(fh, ino.0) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        if !handle.writable {
+            reply.error(Errno::EACCES);
             return;
         }
         let mut bytes = state
             .pending
-            .remove(&ino.0)
-            .unwrap_or_else(|| state.data(ino.0).unwrap_or_default());
+            .remove(&handle.ino)
+            .unwrap_or_else(|| state.data(handle.ino).unwrap_or_default());
         let start = offset as usize;
         if start > bytes.len() {
             bytes.resize(start, 0);
@@ -735,7 +978,7 @@ impl Filesystem for FungosFs {
             bytes.resize(end, 0);
         }
         bytes[start..end].copy_from_slice(data);
-        state.pending.insert(ino.0, bytes);
+        state.pending.insert(handle.ino, bytes);
         reply.written(data.len() as u32);
     }
 
@@ -752,7 +995,7 @@ impl Filesystem for FungosFs {
             return;
         };
         match state.accept(fh) {
-            Ok(()) => reply.ok(),
+            Ok(_) => reply.ok(),
             Err(error) => reply.error(error),
         }
     }
@@ -771,12 +1014,19 @@ impl Filesystem for FungosFs {
             reply.error(Errno::EIO);
             return;
         };
-        if let Err(error) = state.accept(fh) {
-            reply.error(error);
-            return;
-        }
-        match state.write_back(ino.0) {
-            Ok(()) => reply.ok(),
+        let handle = match state.accept_for(fh, ino.0) {
+            Ok(handle) => handle.clone(),
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+        match state.write_back(handle.ino) {
+            Ok(()) => {
+                state.release_handle(fh);
+                state.invalidate_children();
+                reply.ok()
+            }
             Err(error) => reply.error(errno(&error)),
         }
     }
@@ -853,11 +1103,18 @@ impl Filesystem for FungosFs {
         // version instead of an empty v1 followed by the real v2.
         let ino = state.ino_for(&path, false);
         state.pending.insert(ino, Vec::new());
+        let handle = match state.open_handle(ino, true) {
+            Ok(handle) => handle,
+            Err(error) => {
+                reply.error(errno(&error));
+                return;
+            }
+        };
         reply.created(
             &ttl(),
             &FungosFs::attr(ino, 0, false, now_ms()),
             generation_attr(state.generation),
-            state.handle(),
+            handle,
             FopenFlags::empty(),
         );
     }
@@ -1152,8 +1409,8 @@ mod tests {
     #[test]
     fn a_handle_from_before_a_reopen_is_rejected_after_it() {
         let temp = tempfile::tempdir().unwrap();
-        let departs = mount(temp.path());
-        let stale = departs.handle();
+        let mut departs = mount(temp.path());
+        let stale = departs.open_dir_handle(ROOT).unwrap();
         drop(departs);
 
         let restarted = mount(temp.path());
@@ -1169,19 +1426,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         drop(mount(temp.path()));
 
-        let restarted = mount(temp.path());
-        assert_eq!(restarted.accept(restarted.handle()), Ok(()));
+        let mut restarted = mount(temp.path());
+        let handle = restarted.open_dir_handle(ROOT).unwrap();
+        assert!(restarted.accept(handle).is_ok());
     }
 
     #[test]
     fn handles_from_different_generations_are_not_interchangeable() {
         let temp = tempfile::tempdir().unwrap();
-        let first = mount(temp.path());
-        let second = mount(temp.path());
+        let mut first = mount(temp.path());
+        let mut second = mount(temp.path());
 
-        assert_ne!(first.handle(), second.handle());
-        assert_eq!(first.accept(second.handle()), Err(Errno::ESTALE));
-        assert_eq!(second.accept(first.handle()), Err(Errno::ESTALE));
+        let first_handle = first.open_dir_handle(ROOT).unwrap();
+        let second_handle = second.open_dir_handle(ROOT).unwrap();
+        assert_eq!(first.accept(second_handle), Err(Errno::ESTALE));
+        assert_eq!(second.accept(first_handle), Err(Errno::ESTALE));
     }
 
     #[test]
@@ -1233,6 +1492,61 @@ mod tests {
         assert_eq!(
             first.mtime,
             UNIX_EPOCH + Duration::from_millis(entry.updated_at_ms as u64)
+        );
+    }
+
+    #[test]
+    fn an_open_handle_keeps_the_version_it_opened() {
+        let (_temp, mut state, ino) = state_with_file(b"old");
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert_eq!(pinned.version, 1);
+        state
+            .vfs
+            .put("doc.md", b"new", "text/markdown", Expect::Any)
+            .unwrap();
+
+        assert_eq!(state.pinned_read(&pinned, 0, 3).unwrap(), b"old");
+        assert_eq!(state.data(ino).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_local_object_is_not_a_verified_hit() {
+        let (temp, mut state, ino) = state_with_file(b"verified");
+        let entry = state.vfs.file("doc.md").unwrap().unwrap();
+        let hex = entry.content_id.hex();
+        let blob = temp
+            .path()
+            .join("cas")
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex);
+        std::fs::remove_file(&blob).unwrap();
+
+        assert!(state.local_verified(&entry.content_id).unwrap().is_none());
+        let handle = state.open_handle(ino, false).unwrap();
+        let pinned = state.accept(handle).unwrap().clone();
+        assert!(state.pinned_read(&pinned, 0, 1).is_err());
+    }
+
+    #[test]
+    fn readdir_cache_is_invalidated_from_the_change_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("dir/a", b"a", "text/plain", Expect::Any).unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+
+        assert_eq!(state.direct_children("dir"), vec![("a".to_string(), false)]);
+        state
+            .vfs
+            .put("dir/b", b"b", "text/plain", Expect::Any)
+            .unwrap();
+        state.change_checked = Instant::now() - CHILD_CACHE_TTL - Duration::from_secs(1);
+        assert_eq!(
+            state.direct_children("dir"),
+            vec![("a".to_string(), false), ("b".to_string(), false)]
         );
     }
 

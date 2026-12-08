@@ -8,7 +8,8 @@ mod provider;
 pub use provider::ContentService;
 
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -19,10 +20,22 @@ use fungos_vfs::{
 };
 use unibus::{Message, client::Client};
 
+struct Flight {
+    status: Mutex<FlightStatus>,
+    wake: Condvar,
+}
+
+struct FlightStatus {
+    started: bool,
+    result: Option<Result<Vec<u8>, String>>,
+}
+
 pub struct UnibusHydrator {
     client: Arc<Client>,
     destination: Option<String>,
     timeout: Duration,
+    /// A cold CID is fetched once even when several callers ask at once.
+    flights: Mutex<HashMap<ContentId, Arc<Flight>>>,
 }
 
 impl UnibusHydrator {
@@ -31,6 +44,7 @@ impl UnibusHydrator {
             client,
             destination,
             timeout: Duration::from_secs(20),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -123,8 +137,8 @@ impl UnibusHydrator {
     }
 }
 
-impl Hydrator for UnibusHydrator {
-    fn fetch(&self, _path: &str, content_id: &ContentId, size: u64) -> Result<Vec<u8>, VfsError> {
+impl UnibusHydrator {
+    fn fetch_uncached(&self, content_id: &ContentId, size: u64) -> Result<Vec<u8>, VfsError> {
         let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while (bytes.len() as u64) < size {
             let remaining = size - bytes.len() as u64;
@@ -141,5 +155,78 @@ impl Hydrator for UnibusHydrator {
             return Err(VfsError::InvalidContentId(content_id.to_string()));
         }
         Ok(bytes)
+    }
+}
+
+impl Hydrator for UnibusHydrator {
+    fn fetch(&self, _path: &str, content_id: &ContentId, size: u64) -> Result<Vec<u8>, VfsError> {
+        let (flight, leader) = {
+            let mut flights = self.flights.lock().expect("hydration flight map");
+            let flight = flights
+                .entry(content_id.clone())
+                .or_insert_with(|| {
+                    Arc::new(Flight {
+                        status: Mutex::new(FlightStatus {
+                            started: false,
+                            result: None,
+                        }),
+                        wake: Condvar::new(),
+                    })
+                })
+                .clone();
+            let leader = {
+                let mut status = flight.status.lock().expect("hydration flight");
+                let leader = !status.started;
+                if leader {
+                    status.started = true;
+                }
+                leader
+            };
+            (flight, leader)
+        };
+
+        if !leader {
+            let mut status = flight.status.lock().expect("hydration flight wait");
+            while status.result.is_none() {
+                status = flight.wake.wait(status).expect("hydration flight wait");
+            }
+            return match &status.result {
+                Some(Ok(bytes)) => Ok(bytes.clone()),
+                Some(Err(error)) => Err(VfsError::Transport(error.clone())),
+                None => Err(VfsError::Transport(
+                    "hydration flight ended without a result".into(),
+                )),
+            };
+        }
+
+        let result = self.fetch_uncached(content_id, size);
+        let stored = result
+            .as_ref()
+            .map(|bytes| Ok(bytes.clone()))
+            .unwrap_or_else(|error| Err(error.to_string()));
+        {
+            let mut status = flight.status.lock().expect("hydration flight publish");
+            status.result = Some(stored);
+            flight.wake.notify_all();
+        }
+        self.flights
+            .lock()
+            .expect("hydration flight map")
+            .remove(content_id);
+        if let Some(status) = flight
+            .status
+            .lock()
+            .expect("hydration flight publish")
+            .result
+            .as_ref()
+        {
+            match status {
+                Ok(bytes) => return Ok(bytes.clone()),
+                Err(error) => return Err(VfsError::Transport(error.clone())),
+            }
+        }
+        Err(VfsError::Transport(
+            "hydration flight ended without a result".into(),
+        ))
     }
 }
