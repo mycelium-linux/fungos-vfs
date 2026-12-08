@@ -1254,7 +1254,7 @@ impl Vfs {
         if ContentId::from_bytes(bytes) != entry.content_id {
             return Err(VfsError::InvalidContentId(entry.content_id.to_string()));
         }
-        self.blobs.put(bytes)?;
+        self.blobs.put_verified(bytes)?;
         self.db.execute(
             "UPDATE files SET hydration='present' WHERE path=?1",
             params![path],

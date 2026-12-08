@@ -145,6 +145,30 @@ impl ContentStore {
         Ok(id)
     }
 
+    /// File bytes, replacing a damaged existing object atomically.
+    ///
+    /// `put` treats an existing path as proof that the content is filed. That
+    /// is the right fast path for ordinary writes, but not for pull-through
+    /// hydration: a present object whose bytes no longer hash to its name must
+    /// be repaired, or the local verified-cache check can never succeed.
+    pub fn put_verified(&self, bytes: &[u8]) -> Result<ContentId, VfsError> {
+        let id = ContentId::from_bytes(bytes);
+        let path = self.path_for(&id);
+        if let Ok(existing) = fs::read(&path) {
+            if existing == bytes {
+                return Ok(id);
+            }
+        }
+        let Some(parent) = path.parent() else {
+            return Err(VfsError::InvalidPath(path.display().to_string()));
+        };
+        fs::create_dir_all(parent)?;
+        let temporary = temporary_path(&path);
+        fs::write(&temporary, bytes)?;
+        fs::rename(temporary, &path)?;
+        Ok(id)
+    }
+
     /// The bytes a content id names.
     ///
     /// The shared store answers first and a legacy per-root directory second, so
@@ -336,6 +360,19 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    #[test]
+    fn put_verified_repairs_a_corrupt_existing_object() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ContentStore::open(temp.path(), None).unwrap();
+        let bytes = b"content that must match its name";
+        let id = store.put(bytes).unwrap();
+        let path = store.path_for(&id);
+        std::fs::write(&path, b"corrupt").unwrap();
+
+        assert_eq!(store.put_verified(bytes).unwrap(), id);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
