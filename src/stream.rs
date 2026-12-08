@@ -40,12 +40,22 @@ use crate::{
     SyncResponse, TransferReport, Vfs, VfsError,
 };
 
-/// The version of the framed format, as it appears on the wire.
+/// The current framed format, as it appears on the wire.
 ///
-/// Named and carried in the request and the header rather than agreed in prose:
-/// a peer speaking a different revision is refused where the error can say which
-/// two versions disagreed.
-pub const STREAM_VERSION: u16 = 2;
+/// Version 3 adds an explicit `content` policy. Version 2 is still accepted so
+/// a content-carrying peer can talk to an older store; a metadata-only request
+/// is deliberately sent as version 3, so an older store refuses it instead of
+/// silently sending bytes the requester did not ask for.
+pub const STREAM_VERSION: u16 = 3;
+
+/// The previous framed format. It has no `content` field and always carries
+/// content, which is why metadata-only must not negotiate down to it.
+pub const LEGACY_STREAM_VERSION: u16 = 2;
+
+/// A peer that predates the `content` field wants the bytes.
+fn wants_content() -> bool {
+    true
+}
 
 /// The largest single frame this format will send or accept.
 ///
@@ -89,6 +99,11 @@ pub struct StreamRequest {
     /// delta. See [`crate::SyncRequest::state`].
     #[serde(default)]
     pub state: bool,
+    /// Whether the answer should carry content. Version 2 peers omit this and
+    /// always get content; version 3 peers must state it. A metadata-only
+    /// request is never allowed to fall back to content.
+    #[serde(default = "wants_content")]
+    pub content: bool,
 }
 
 /// A point a snapshot transfer can continue from.
@@ -268,17 +283,31 @@ pub struct PullClient {
 
 impl PullClient {
     pub fn new(cursor: SyncCursor, limit: usize) -> Self {
+        Self::with_content(cursor, limit, true)
+    }
+
+    /// A client that chooses whether it wants the bytes.
+    ///
+    /// Content requests stay on the legacy version so they remain compatible
+    /// with older stores. Metadata-only requests use version 3; an older store
+    /// therefore refuses rather than silently answering with content.
+    pub fn with_content(cursor: SyncCursor, limit: usize, content: bool) -> Self {
         // A store that holds nothing asks for the state: an empty cursor would
         // otherwise be read as "the whole log", and a store whose writes were all
         // acknowledged has no log to offer.
         let state = cursor.is_empty();
         Self {
             request: StreamRequest {
-                version: STREAM_VERSION,
+                version: if content {
+                    LEGACY_STREAM_VERSION
+                } else {
+                    STREAM_VERSION
+                },
                 cursor,
                 limit,
                 resume: None,
                 state,
+                content,
             },
             session: None,
             staging: None,
@@ -341,7 +370,17 @@ impl PullClient {
             KIND_DELTA => {
                 let response: SyncResponse = serde_json::from_slice(&body)
                     .map_err(|error| transport("decode delta", error))?;
-                let outcomes = vfs.apply_sync(&response)?;
+                if !self.request.content && !response.content.is_empty() {
+                    return Err(transport(
+                        "read delta",
+                        "metadata-only request received content",
+                    ));
+                }
+                let outcomes = if self.request.content {
+                    vfs.apply_sync(&response)?
+                } else {
+                    vfs.apply_sync_with(&response, true)?
+                };
                 // A delta is not a transfer to resume: there is nothing staged
                 // and nothing to continue.
                 self.session = None;
@@ -374,12 +413,12 @@ impl PullClient {
     {
         let header: SnapshotHeader = serde_json::from_slice(body)
             .map_err(|error| transport("decode snapshot header", error))?;
-        if header.version != STREAM_VERSION {
+        if header.version != self.request.version {
             return Err(transport(
                 "read snapshot header",
                 format!(
-                    "peer speaks stream version {}, this store speaks {STREAM_VERSION}",
-                    header.version
+                    "peer answered stream version {}, this client asked for {}",
+                    header.version, self.request.version
                 ),
             ));
         }
@@ -410,11 +449,21 @@ impl PullClient {
             match kind {
                 KIND_ENTRY => {
                     let (entry, content) = decode_entry(&body)?;
+                    if !self.request.content && !content.is_empty() {
+                        return Err(transport(
+                            "read snapshot entry",
+                            "metadata-only request received content",
+                        ));
+                    }
                     let Some(staging) = self.staging.as_mut() else {
                         return Err(transport("stage entry", "no snapshot is in flight"));
                     };
                     received += content.len() as u64;
-                    staging.stage(vfs, &entry, Some(content))?;
+                    if self.request.content {
+                        staging.stage(vfs, &entry, Some(content))?;
+                    } else {
+                        staging.stage_placeholder(vfs, &entry)?;
+                    }
                     self.applied += 1;
                 }
                 KIND_END => {
@@ -487,15 +536,22 @@ where
     }
     let request: StreamRequest =
         serde_json::from_slice(&body).map_err(|error| transport("decode request", error))?;
-    if request.version != STREAM_VERSION {
+    if request.version != LEGACY_STREAM_VERSION && request.version != STREAM_VERSION {
         return Err(transport(
             "read request",
             format!(
-                "peer speaks stream version {}, this store speaks {STREAM_VERSION}",
+                "peer speaks stream version {}, this store speaks {LEGACY_STREAM_VERSION} or {STREAM_VERSION}",
                 request.version
             ),
         ));
     }
+    if request.version == LEGACY_STREAM_VERSION && !request.content {
+        return Err(transport(
+            "read request",
+            "metadata-only requires stream version 3; version 2 always carries content",
+        ));
+    }
+    let with_content = request.version == LEGACY_STREAM_VERSION || request.content;
     let batch = if request.state {
         vfs.answer_state()?
     } else {
@@ -506,7 +562,7 @@ where
     let Some(snapshot) = batch.snapshot else {
         // The delta path, unchanged: the same value the whole-message carrier
         // builds, over the same framing it always had, in one frame.
-        let response = vfs.pack_content(batch, true)?;
+        let response = vfs.pack_content(batch, with_content)?;
         let entries = response.ops.len() as u64;
         let content_bytes: u64 = response
             .content
@@ -537,7 +593,7 @@ where
         _ => 0,
     };
     let header = SnapshotHeader {
-        version: STREAM_VERSION,
+        version: request.version,
         session: session.clone(),
         watermark: snapshot.watermark.clone(),
         entry_count,
@@ -550,9 +606,13 @@ where
     let mut entries = 0u64;
     let mut content_bytes = 0u64;
     for entry in &snapshot.entries[first_entry as usize..] {
-        let content = match &entry.content_id {
-            Some(content_id) => vfs.content(content_id)?,
-            None => Vec::new(),
+        let content = if with_content {
+            match &entry.content_id {
+                Some(content_id) => vfs.content(content_id)?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
         content_bytes += content.len() as u64;
         let body = encode_entry(entry, &content)?;
@@ -626,7 +686,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Cut<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Expect, Hlc, NodeRole, SyncRequest, Vfs};
+    use crate::{Expect, Hlc, Hydration, NodeRole, SyncRequest, Vfs};
     use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
     /// Two stores on one host: the same origin, distinct store identities, which
@@ -833,6 +893,102 @@ mod tests {
             "a delta inside retention is not a session"
         );
         assert_eq!(b.get("notes/two.md").unwrap(), b"two");
+    }
+
+    #[test]
+    fn metadata_only_negotiates_version_three_and_never_version_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, b) = pair(dir.path());
+        a.put("note.md", b"note", "text/markdown", Expect::Any)
+            .unwrap();
+
+        let metadata = PullClient::with_content(b.sync_cursor().unwrap(), 100, false);
+        assert_eq!(metadata.request.version, STREAM_VERSION);
+        assert!(!metadata.request.content);
+
+        let content = PullClient::with_content(b.sync_cursor().unwrap(), 100, true);
+        assert_eq!(content.request.version, LEGACY_STREAM_VERSION);
+        assert!(content.request.content);
+    }
+
+    #[test]
+    fn metadata_only_delta_stages_a_placeholder_and_transfers_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = separate_pair(dir.path());
+        a.put("seed.md", b"seed", "text/markdown", Expect::Any)
+            .unwrap();
+        let mut first = PullClient::new(b.sync_cursor().unwrap(), 100);
+        let (_, pulled) = runtime().block_on(exchange(&mut a, &mut first, &mut b, MAX_FRAME, None));
+        assert_eq!(pulled.unwrap(), vec![ApplyOutcome::Snapshot]);
+
+        a.put("notes/two.md", b"two", "text/markdown", Expect::Any)
+            .unwrap();
+        let mut client = PullClient::with_content(b.sync_cursor().unwrap(), 100, false);
+        let (served, pulled) =
+            runtime().block_on(exchange(&mut a, &mut client, &mut b, MAX_FRAME, None));
+        assert_eq!(pulled.unwrap(), vec![ApplyOutcome::Applied]);
+        let served = served.unwrap();
+        assert_eq!(served.content_bytes, 0);
+        assert!(client.report().session.is_none());
+        assert_eq!(client.report().content_bytes, 0);
+        assert_eq!(
+            b.file("notes/two.md").unwrap().unwrap().hydration,
+            Hydration::Placeholder
+        );
+        assert!(matches!(
+            b.get("notes/two.md"),
+            Err(VfsError::NotHydrated(_))
+        ));
+    }
+
+    #[test]
+    fn metadata_only_snapshot_stages_placeholders_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = separate_pair(dir.path());
+        let (mut a, mut b, files) = behind_horizon(a, b, 4, 4096);
+
+        let mut client = PullClient::with_content(b.sync_cursor().unwrap(), 100, false);
+        let (served, pulled) =
+            runtime().block_on(exchange(&mut a, &mut client, &mut b, MAX_FRAME, None));
+        assert_eq!(pulled.unwrap(), vec![ApplyOutcome::Snapshot]);
+        let served = served.unwrap();
+        assert_eq!(served.content_bytes, 0);
+        assert_eq!(client.report().content_bytes, 0);
+        for (path, _) in files.iter().skip(1) {
+            let entry = b.file(path).unwrap().unwrap();
+            assert_eq!(entry.hydration, Hydration::Placeholder, "{path}");
+            assert!(matches!(b.get(path), Err(VfsError::NotHydrated(_))));
+        }
+    }
+
+    #[test]
+    fn metadata_only_in_the_legacy_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, _b) = pair(dir.path());
+        let result = runtime().block_on(async {
+            let (mut client_io, server_io) = tokio::io::duplex(4 * 1024);
+            let request = StreamRequest {
+                version: LEGACY_STREAM_VERSION,
+                cursor: SyncCursor::new(),
+                limit: 10,
+                resume: None,
+                state: false,
+                content: false,
+            };
+            let body = serde_json::to_vec(&request).unwrap();
+            write_frame(&mut client_io, MAX_FRAME, KIND_REQUEST, &body)
+                .await
+                .unwrap();
+            let (mut server_recv, mut server_send) = tokio::io::split(server_io);
+            serve(&mut a, &mut server_recv, &mut server_send, MAX_FRAME).await
+        });
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("metadata-only requires stream version 3"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1106,6 +1262,7 @@ mod tests {
                 limit: 10,
                 resume: None,
                 state: false,
+                content: true,
             };
             let body = serde_json::to_vec(&request).unwrap();
             write_frame(&mut client_io, MAX_FRAME, KIND_REQUEST, &body)

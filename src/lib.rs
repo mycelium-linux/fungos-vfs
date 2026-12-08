@@ -66,7 +66,7 @@ pub use provider::{
     MAX_PROVIDER_FRAME, PROVIDER_VERSION, ProviderReplica, ProviderReply, ProviderRequest,
     ProviderServer,
 };
-pub use quic::{SyncServer, pull_over_quic};
+pub use quic::{SyncServer, pull_over_quic, pull_over_quic_with};
 pub use replica::{
     DiskReplica, Fetched, FetchedRange, Hydrated, Replica, ReplicaConfig, ReplicaSpec, Replicas,
     Replicated, Stored, config_path as replica_config_path,
