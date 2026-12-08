@@ -82,3 +82,7 @@ tempfile = "3"
 [[bin]]
 name = "fungos-vfs"
 path = "src/main.rs"
+
+[[example]]
+name = "make_mycelium_grant"
+required-features = ["mycelium"]
