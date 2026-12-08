@@ -89,7 +89,7 @@ mounts a supplied binary with its own CAS, and reports idle CPU, cold/warm
 traversal, distinct metadata reads, repeated root readdir, FUSE-process CPU,
 DB `rchar`, and network bytes (zero without a hydrator).
 
-Baseline `0635430`: `89eb463110e8f6b6f260a3fe64bc0ef195eb33a3d8eab965906b85f7b05ce20f`  
+Baseline `0635430`: `89eb463110e8f6b6f260a3fe64bc0ef195eb33a3d8eab965906b85f7b05ce20f`
 Patched: `2c6651c11c41cb3f7d8cf5bb6de8745d18ed45ebee7b3451627320a9f6999fa5`
 
 ```text
