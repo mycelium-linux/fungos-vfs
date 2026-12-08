@@ -16,7 +16,9 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Parser, ValueEnum};
-use fungos_vfs::{ContentId, Expect, FileEntry, Hydrator, NodeRole, Vfs, VfsError, normalize_path};
+use fungos_vfs::{
+    ContentId, Expect, FileEntry, Hydrator, NodeRole, ObjectIdentity, Vfs, VfsError, normalize_path,
+};
 use fungos_vfs_unibus::UnibusHydrator;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -223,6 +225,8 @@ struct State {
     children_cache: HashMap<String, (Instant, Vec<(String, bool)>)>,
     change_cursor: i64,
     change_checked: Instant,
+    /// Digests already verified for an unchanged CAS object identity.
+    verified_objects: HashMap<ContentId, ObjectIdentity>,
 }
 
 impl State {
@@ -242,6 +246,7 @@ impl State {
             children_cache: HashMap::new(),
             change_cursor,
             change_checked: Instant::now(),
+            verified_objects: HashMap::new(),
         };
         state.seed_namespace();
         state
@@ -428,13 +433,48 @@ impl State {
     /// This is deliberately before the hydrator: an immutable local copy that
     /// matches its digest costs no network, while a missing or corrupt copy is a
     /// miss. A corrupt copy is not returned as a successful read.
-    fn local_verified(&self, content_id: &ContentId) -> Result<Option<Vec<u8>>, VfsError> {
-        match self.vfs.content(content_id) {
-            Ok(bytes) if ContentId::from_bytes(&bytes) == *content_id => Ok(Some(bytes)),
-            Ok(_) => Ok(None),
-            Err(VfsError::NotHydrated(_)) => Ok(None),
-            Err(error) => Err(error),
+    fn local_verified(&mut self, content_id: &ContentId) -> Result<Option<Vec<u8>>, VfsError> {
+        let Some(identity) = self.vfs.content_identity(content_id) else {
+            return Ok(None);
+        };
+        let bytes = match self.vfs.content(content_id) {
+            Ok(bytes) => bytes,
+            Err(VfsError::NotHydrated(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if ContentId::from_bytes(&bytes) != *content_id {
+            self.verified_objects.remove(content_id);
+            return Ok(None);
         }
+        self.verified_objects.insert(content_id.clone(), identity);
+        Ok(Some(bytes))
+    }
+
+    /// A bounded read from a previously verified immutable object.
+    ///
+    /// The first access verifies the digest. Later reads only re-check the
+    /// object's cheap file identity; a replacement, truncation or mtime change
+    /// falls back to a full verification. This avoids hashing the whole CAD or
+    /// video object for every page while keeping the digest authoritative.
+    fn local_range(
+        &mut self,
+        content_id: &ContentId,
+        offset: u64,
+        size: u32,
+    ) -> Result<Option<Vec<u8>>, VfsError> {
+        let Some(identity) = self.vfs.content_identity(content_id) else {
+            return Ok(None);
+        };
+        if self.verified_objects.get(content_id) != Some(&identity) {
+            let bytes = self.vfs.content(content_id)?;
+            if ContentId::from_bytes(&bytes) != *content_id {
+                self.verified_objects.remove(content_id);
+                return Ok(None);
+            }
+            self.verified_objects.insert(content_id.clone(), identity);
+        }
+        let bytes = self.vfs.content_range(content_id, offset, size)?;
+        Ok(Some(bytes))
     }
 
     /// Fetch and atomically publish a verified cold miss.
@@ -460,6 +500,12 @@ impl State {
             return Ok(bytes);
         }
         if let Some(bytes) = self.local_verified(content_id)? {
+            self.verified_objects.insert(
+                content_id.clone(),
+                self.vfs
+                    .content_identity(content_id)
+                    .ok_or_else(|| VfsError::NotHydrated(content_id.to_string()))?,
+            );
             return Ok(bytes);
         }
         let Some(hydrator) = self.hydrator.clone() else {
@@ -510,6 +556,12 @@ impl State {
             .filter(|entry| entry.content_id == content_id)
             .map(|entry| entry.size)
             .unwrap_or(0);
+        if let Some(bytes) = self
+            .local_range(&content_id, offset, size)
+            .map_err(|error| errno(&error))?
+        {
+            return Ok(bytes);
+        }
         let bytes = self
             .content_for(&handle.path, &content_id, size_hint)
             .map_err(|error| errno(&error))?;
@@ -1508,6 +1560,32 @@ mod tests {
 
         assert_eq!(state.pinned_read(&pinned, 0, 3).unwrap(), b"old");
         assert_eq!(state.data(ino).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_verified_identity_reads_ranges_without_trusting_a_later_corruption() {
+        let (temp, mut state, ino) = state_with_file(b"abcdefghij");
+        let entry = state.vfs.file("doc.md").unwrap().unwrap();
+        assert_eq!(
+            state.local_range(&entry.content_id, 2, 4).unwrap(),
+            Some(b"cdef".to_vec())
+        );
+
+        let hex = entry.content_id.hex();
+        let blob = temp
+            .path()
+            .join("cas")
+            .join("objects")
+            .join(&hex[..2])
+            .join(hex);
+        std::fs::write(&blob, b"corrupt!!!").unwrap();
+        assert!(
+            state
+                .local_range(&entry.content_id, 0, 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.open_handle(ino, false).is_ok());
     }
 
     #[test]

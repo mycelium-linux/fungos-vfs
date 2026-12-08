@@ -66,6 +66,7 @@ pub use session::{
     Role, Session, SessionSummary, ToolCall, Turn, Usage, blob_key as session_blob_key,
     record_key as session_record_key,
 };
+pub use store::ObjectIdentity;
 pub use stream::{MAX_FRAME, PullClient, Resume, STREAM_VERSION, SnapshotHeader, StreamRequest};
 pub use sync::{
     ApplyOutcome, CompactionReport, ContentBlob, Divergence, MESSAGE_VERSION, SessionId, Snapshot,

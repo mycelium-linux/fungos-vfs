@@ -1972,6 +1972,20 @@ impl Vfs {
         self.blobs.get(content_id)
     }
 
+    pub fn content_identity(&self, content_id: &ContentId) -> Option<crate::ObjectIdentity> {
+        self.blobs.object_identity(content_id)
+    }
+
+    /// A bounded local range, without rereading the rest of the object.
+    pub fn content_range(
+        &self,
+        content_id: &ContentId,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.blobs.read_range(content_id, offset, length)
+    }
+
     /// Apply a remote write without enqueueing a new local op.
     ///
     /// The op is already in the origin's log; recording it again here would
