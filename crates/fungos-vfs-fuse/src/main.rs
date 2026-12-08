@@ -769,6 +769,11 @@ impl State {
         self.vfs.put(to, &bytes, &source.media_type, Expect::Any)?;
         self.vfs.remove(from)?;
         self.forget(from);
+        // Keep the target addressable after the source inode is forgotten. A
+        // kernel dentry may be invalidated by the rename, and a missing path
+        // mapping would turn the next lookup into a transient ENOENT.
+        self.ino_for(to, false);
+        self.invalidate_children();
         Ok(())
     }
 
@@ -1597,6 +1602,8 @@ impl Filesystem for FungosFs {
         match state.vfs.rename(&from, &to) {
             Ok(_) => {
                 state.forget(&from);
+                state.ino_for(&to, false);
+                state.invalidate_children();
                 reply.ok();
             }
             Err(error) => reply.error(errno(&error)),
@@ -1813,6 +1820,30 @@ mod tests {
         let mut state = State::new(vfs, None);
         let ino = state.ino_for("doc.md", false);
         (temp, state, ino)
+    }
+
+    #[test]
+    fn atomic_replace_keeps_the_target_addressable_for_an_immediate_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.put("target.md", b"old", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.put("target.md.tmp", b"new", "text/markdown", Expect::Any)
+            .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut state = State::new(vfs, None);
+        let target_ino = state.ino_for("target.md", false);
+
+        state.replace_file("target.md.tmp", "target.md").unwrap();
+
+        assert_eq!(
+            state.entry("target.md").unwrap().content_id,
+            ContentId::from_bytes(b"new")
+        );
+        assert_eq!(state.ino_for("target.md", false), target_ino);
+        assert!(state.paths.contains_key(&target_ino));
+        assert_eq!(state.data(target_ino).unwrap(), b"new");
     }
 
     #[test]
