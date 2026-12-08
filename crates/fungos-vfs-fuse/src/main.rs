@@ -545,9 +545,9 @@ impl Filesystem for FungosFs {
             reply.attr(&ttl(), &FungosFs::attr(ino.0, 4096, true, 0));
             return;
         }
-        // One namespace lookup serves both size and mtime. The earlier shape
-        // queried the same row again for mtime, which doubled the metadata
-        // amplification on every Finder/editor poll.
+        // One namespace lookup serves both size and mtime. This keeps the
+        // stable-mtime backport from adding a second query on every Finder or
+        // editor metadata poll.
         let entry = state.entry(&path);
         let size = state
             .pending

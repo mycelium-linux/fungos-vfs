@@ -46,7 +46,7 @@ The source-level defect is `attr()`: it sets `atime`, `mtime`, `ctime`, and
 and editors compare mtimes; an unchanged file therefore appears changed on every
 poll. Later PR24 commit `f798102` already replaced this with the entry's
 `updated_at_ms`. The backport here also keeps one entry lookup for both size and
-mtime instead of querying the same row twice.
+mtime, avoiding a second query on each metadata poll.
 
 ## Disposable benchmark
 
