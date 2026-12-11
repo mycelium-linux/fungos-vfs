@@ -331,9 +331,22 @@ fn upload(s3: &S3Config, object: &EncryptedObject, ciphertext: &[u8]) -> Result<
         bail!("ciphertext hash changed while uploading");
     }
     let id = ContentId::parse(&object.ciphertext_content_id)?;
-    s3.replica()
-        .put(&id, ciphertext)
+    // Stage the ciphertext so the R2 adapter can use bounded multipart upload
+    // and independently read the exact CID back. A local HTTP success alone is
+    // not a durable acknowledgment.
+    let staged = tempfile::NamedTempFile::new().context("stage encrypted object")?;
+    std::fs::write(staged.path(), ciphertext).context("write encrypted staging file")?;
+    let journal = staged.path().with_extension("upload-journal");
+    let receipt = s3
+        .replica()
+        .put_verified_from_path(&id, staged.path(), &journal)
         .map_err(|error| anyhow!("upload {}: {error}", object.ciphertext_content_id))?;
+    if receipt.readback_content_id != id {
+        bail!(
+            "readback for {} did not match its CID",
+            object.ciphertext_content_id
+        );
+    }
     Ok(())
 }
 
