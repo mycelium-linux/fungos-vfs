@@ -19,8 +19,10 @@
 //! upload.
 
 use std::{
+    fs,
     io::{ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -39,6 +41,17 @@ pub const PROVIDER_VERSION: u16 = 1;
 /// A range is already bounded at [`MAX_RANGE_BYTES`]; this is the outer guard on
 /// the length prefix, so a wrong number is refused before anything is allocated.
 pub const MAX_PROVIDER_FRAME: usize = 64 * 1024 * 1024 + 4096;
+
+/// Ceiling for a chunked provider upload.
+///
+/// The whole object is never held in memory: the receiver writes chunks to a
+/// temp file and hashes them as they arrive. This is the outer resource bound
+/// for that file, deliberately separate from the 64 MiB single-frame bound.
+pub const MAX_PROVIDER_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Size of one upload chunk on both sides. It is the same 64 KiB range used by
+/// provider reads, so the frame limit and the resource limit stay one policy.
+const CHUNK_BYTES: u32 = 64 * 1024;
 
 /// Status byte on every reply. A number, not a JSON field, so a provider that
 /// cannot even produce a reply body still has a way to say no.
@@ -59,6 +72,9 @@ pub struct ProviderRequest {
     pub offset: u64,
     #[serde(default)]
     pub length: u32,
+    /// Total object size, required by a chunked `put-begin`.
+    #[serde(default)]
+    pub total: u64,
 }
 
 impl ProviderRequest {
@@ -69,6 +85,7 @@ impl ProviderRequest {
             content_id: None,
             offset: 0,
             length: 0,
+            total: 0,
         }
     }
 
@@ -79,6 +96,7 @@ impl ProviderRequest {
             content_id: Some(id.clone()),
             offset,
             length,
+            total: 0,
         }
     }
 }
@@ -102,6 +120,9 @@ pub struct ProviderReply {
     pub locator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Bytes already staged by a resumable chunked `put-begin`.
+    #[serde(default)]
+    pub offset: u64,
 }
 
 fn transport(what: &str, error: impl std::fmt::Display) -> VfsError {
@@ -179,12 +200,18 @@ fn read_reply(stream: &mut impl Read) -> Result<(u8, ProviderReply, Vec<u8>), Vf
 /// an adapter crate be five lines: implement [`Replica`], bind, serve.
 pub struct ProviderServer {
     listener: TcpListener,
+    upload_dir: PathBuf,
 }
 
 impl ProviderServer {
     pub fn bind(addr: impl ToSocketAddrs) -> Result<Self, VfsError> {
         let listener = TcpListener::bind(addr)?;
-        Ok(Self { listener })
+        let upload_dir =
+            std::env::temp_dir().join(format!("mycelium-vfs-provider-{}", std::process::id()));
+        Ok(Self {
+            listener,
+            upload_dir,
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, VfsError> {
@@ -195,7 +222,7 @@ impl ProviderServer {
     pub fn serve(&self, replica: &dyn Replica) -> Result<(), VfsError> {
         for stream in self.listener.incoming() {
             let stream = stream?;
-            serve_connection(stream, replica)?;
+            serve_connection(stream, replica, &self.upload_dir)?;
         }
         Ok(())
     }
@@ -207,16 +234,128 @@ impl ProviderServer {
     pub fn serve_n(&self, replica: &dyn Replica, count: usize) -> Result<usize, VfsError> {
         let mut served = 0;
         for stream in self.listener.incoming().take(count) {
-            serve_connection(stream?, replica)?;
+            serve_connection(stream?, replica, &self.upload_dir)?;
             served += 1;
         }
         Ok(served)
     }
 }
 
-fn serve_connection(mut stream: TcpStream, replica: &dyn Replica) -> Result<(), VfsError> {
+/// One resumable chunked upload. The partial file is deliberately left in
+/// place when a connection dies; a later `put-begin` for the same content id
+/// reopens it and reports the staged offset. Successful publish or explicit
+/// abort removes it.
+struct PendingUpload {
+    id: ContentId,
+    total: u64,
+    offset: u64,
+    path: PathBuf,
+    file: fs::File,
+    hasher: blake3::Hasher,
+}
+
+impl PendingUpload {
+    fn begin(dir: &Path, id: ContentId, total: u64) -> Result<Self, VfsError> {
+        if total == 0 || total > MAX_PROVIDER_STREAM_BYTES {
+            return Err(VfsError::InvalidPath(format!(
+                "upload total {total} is outside 1..={MAX_PROVIDER_STREAM_BYTES}"
+            )));
+        }
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}.part", id.hex()));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        let mut offset = file.metadata()?.len();
+        if offset > total {
+            file.set_len(0)?;
+            offset = 0;
+        }
+        let mut hasher = blake3::Hasher::new();
+        if offset > 0 {
+            let mut input = fs::File::open(&path)?;
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                use std::io::Read as _;
+                let read = input.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+        }
+        Ok(Self {
+            id,
+            total,
+            offset,
+            path,
+            file,
+            hasher,
+        })
+    }
+
+    fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<u64, VfsError> {
+        if offset != self.offset {
+            return Err(VfsError::InvalidPath(format!(
+                "chunk starts at {offset}, staged offset is {}",
+                self.offset
+            )));
+        }
+        if bytes.is_empty() || bytes.len() > CHUNK_BYTES as usize {
+            return Err(VfsError::InvalidPath(format!(
+                "chunk length {} is outside 1..={CHUNK_BYTES}",
+                bytes.len()
+            )));
+        }
+        if self.offset.saturating_add(bytes.len() as u64) > self.total {
+            return Err(VfsError::InvalidPath(format!(
+                "chunk would exceed declared total {}",
+                self.total
+            )));
+        }
+        self.file.write_all(bytes)?;
+        self.file.flush()?;
+        self.hasher.update(bytes);
+        self.offset += bytes.len() as u64;
+        Ok(self.offset)
+    }
+
+    fn finish(&mut self, replica: &dyn Replica) -> Result<Stored, VfsError> {
+        if self.offset != self.total {
+            return Err(VfsError::InvalidPath(format!(
+                "upload ended at {}, expected {}",
+                self.offset, self.total
+            )));
+        }
+        self.file.sync_all()?;
+        let actual = format!("blake3:{}", self.hasher.finalize().to_hex());
+        if actual != self.id.0 {
+            let _ = fs::remove_file(&self.path);
+            return Err(VfsError::InvalidContentId(format!(
+                "chunked upload does not match the bytes sent: hashes to {actual}, expected {}",
+                self.id
+            )));
+        }
+        let stored = replica.put_from_path(&self.id, &self.path)?;
+        let _ = fs::remove_file(&self.path);
+        Ok(stored)
+    }
+
+    fn abort(self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn serve_connection(
+    mut stream: TcpStream,
+    replica: &dyn Replica,
+    upload_dir: &Path,
+) -> Result<(), VfsError> {
     let _ = stream.set_nodelay(true);
     let peer = stream.peer_addr().ok();
+    let mut pending: Option<PendingUpload> = None;
     loop {
         let Some(body) = read_frame(&mut stream)? else {
             return Ok(());
@@ -314,6 +453,192 @@ fn serve_connection(mut stream: TcpStream, replica: &dyn Replica) -> Result<(), 
                         write_reply(&mut stream, FAILED, &reply, &[])?;
                     }
                 }
+            }
+            "put-begin" => {
+                let Some(id) = request.content_id.clone() else {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some("put-begin needs a content id".to_owned()),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, FAILED, &reply, &[])?;
+                    continue;
+                };
+                if !replica.writable() {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some(format!("{} is read-only", replica.name())),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, REFUSED, &reply, &[])?;
+                    continue;
+                }
+                match PendingUpload::begin(upload_dir, id, request.total) {
+                    Ok(upload) => {
+                        let reply = ProviderReply {
+                            version: PROVIDER_VERSION,
+                            name: replica.name().to_owned(),
+                            writable: true,
+                            offset: upload.offset,
+                            detail: Some(if upload.offset == 0 {
+                                "started".to_owned()
+                            } else {
+                                format!("resumed at {}", upload.offset)
+                            }),
+                            ..ProviderReply::default()
+                        };
+                        pending = Some(upload);
+                        write_reply(&mut stream, OK, &reply, &[])?;
+                    }
+                    Err(error) => {
+                        let reply = ProviderReply {
+                            version: PROVIDER_VERSION,
+                            name: replica.name().to_owned(),
+                            detail: Some(format!("{error}")),
+                            ..ProviderReply::default()
+                        };
+                        write_reply(&mut stream, FAILED, &reply, &[])?;
+                    }
+                }
+            }
+            "put-chunk" => {
+                let Some(id) = request.content_id.as_ref() else {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some("put-chunk needs a content id".to_owned()),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, FAILED, &reply, &[])?;
+                    continue;
+                };
+                let payload = read_frame(&mut stream)?.unwrap_or_default();
+                if request.length != payload.len() as u32 {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some("put-chunk length does not match payload".to_owned()),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, REFUSED, &reply, &[])?;
+                    continue;
+                }
+                let Some(upload) = pending.as_mut() else {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some("put-chunk has no open upload".to_owned()),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, FAILED, &reply, &[])?;
+                    continue;
+                };
+                if upload.id != *id {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some(
+                            "put-chunk content id does not match the open upload".to_owned(),
+                        ),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, REFUSED, &reply, &[])?;
+                    continue;
+                }
+                match upload.append(request.offset, &payload) {
+                    Ok(offset) => {
+                        let reply = ProviderReply {
+                            version: PROVIDER_VERSION,
+                            name: replica.name().to_owned(),
+                            writable: true,
+                            offset,
+                            ..ProviderReply::default()
+                        };
+                        write_reply(&mut stream, OK, &reply, &[])?;
+                    }
+                    Err(error) => {
+                        let reply = ProviderReply {
+                            version: PROVIDER_VERSION,
+                            name: replica.name().to_owned(),
+                            detail: Some(format!("{error}")),
+                            ..ProviderReply::default()
+                        };
+                        write_reply(&mut stream, FAILED, &reply, &[])?;
+                    }
+                }
+            }
+            "put-end" => {
+                let Some(id) = request.content_id.as_ref() else {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some("put-end needs a content id".to_owned()),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, FAILED, &reply, &[])?;
+                    continue;
+                };
+                let Some(mut upload) = pending.take() else {
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some("put-end has no open upload".to_owned()),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, FAILED, &reply, &[])?;
+                    continue;
+                };
+                if upload.id != *id {
+                    pending = Some(upload);
+                    let reply = ProviderReply {
+                        version: PROVIDER_VERSION,
+                        name: replica.name().to_owned(),
+                        detail: Some(
+                            "put-end content id does not match the open upload".to_owned(),
+                        ),
+                        ..ProviderReply::default()
+                    };
+                    write_reply(&mut stream, REFUSED, &reply, &[])?;
+                    continue;
+                }
+                match upload.finish(replica) {
+                    Ok(stored) => {
+                        let reply = ProviderReply {
+                            version: PROVIDER_VERSION,
+                            name: replica.name().to_owned(),
+                            writable: true,
+                            detail: Some(match stored {
+                                Stored::Added => "added".to_owned(),
+                                Stored::AlreadyPresent => "already".to_owned(),
+                            }),
+                            ..ProviderReply::default()
+                        };
+                        write_reply(&mut stream, OK, &reply, &[])?;
+                    }
+                    Err(error) => {
+                        let reply = ProviderReply {
+                            version: PROVIDER_VERSION,
+                            name: replica.name().to_owned(),
+                            detail: Some(format!("{error}")),
+                            ..ProviderReply::default()
+                        };
+                        write_reply(&mut stream, FAILED, &reply, &[])?;
+                    }
+                }
+            }
+            "put-abort" => {
+                if let Some(upload) = pending.take() {
+                    upload.abort();
+                }
+                let reply = ProviderReply {
+                    version: PROVIDER_VERSION,
+                    name: replica.name().to_owned(),
+                    detail: Some("aborted".to_owned()),
+                    ..ProviderReply::default()
+                };
+                write_reply(&mut stream, OK, &reply, &[])?;
             }
             "put" => {
                 let Some(id) = request.content_id.as_ref() else {
@@ -429,6 +754,117 @@ impl ProviderReplica {
             timeout,
         })
     }
+
+    /// Chunked upload over the existing provider protocol. Returns `None` only
+    /// when the peer explicitly says it does not know the extension, so a small
+    /// object can still use the legacy one-frame write.
+    fn put_chunked(&self, id: &ContentId, bytes: &[u8]) -> Result<Option<Stored>, VfsError> {
+        if bytes.len() as u64 > MAX_PROVIDER_STREAM_BYTES {
+            return Err(VfsError::Transport(format!(
+                "{} bytes exceeds the {MAX_PROVIDER_STREAM_BYTES} byte streamed provider limit",
+                bytes.len()
+            )));
+        }
+        let mut stream = dial(&self.endpoint, self.timeout)?;
+        let begin = ProviderRequest {
+            version: PROVIDER_VERSION,
+            op: "put-begin".to_owned(),
+            content_id: Some(id.clone()),
+            offset: 0,
+            length: 0,
+            total: bytes.len() as u64,
+        };
+        let body =
+            serde_json::to_vec(&begin).map_err(|error| transport("encode put-begin", error))?;
+        write_frame(&mut stream, &body)?;
+        let (status, reply, _) = read_reply(&mut stream)?;
+        if status != OK {
+            let detail = reply.detail.unwrap_or_default();
+            let _ = stream.shutdown(Shutdown::Both);
+            if detail.contains("unknown op") {
+                return Ok(None);
+            }
+            return Err(VfsError::Transport(format!("{}: {detail}", self.name)));
+        }
+        let mut offset = reply.offset;
+        if offset > bytes.len() as u64 {
+            return Err(VfsError::Transport(format!(
+                "{} resumed at {offset}, beyond {} bytes",
+                self.name,
+                bytes.len()
+            )));
+        }
+        while offset < bytes.len() as u64 {
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let end = (start + CHUNK_BYTES as usize).min(bytes.len());
+            let request = ProviderRequest {
+                version: PROVIDER_VERSION,
+                op: "put-chunk".to_owned(),
+                content_id: Some(id.clone()),
+                offset,
+                length: (end - start) as u32,
+                total: bytes.len() as u64,
+            };
+            let body = serde_json::to_vec(&request)
+                .map_err(|error| transport("encode put-chunk", error))?;
+            write_frame(&mut stream, &body)?;
+            write_frame(&mut stream, &bytes[start..end])?;
+            let (status, reply, _) = read_reply(&mut stream)?;
+            if status != OK {
+                let detail = reply.detail.unwrap_or_default();
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(VfsError::Transport(format!("{}: {detail}", self.name)));
+            }
+            offset = reply.offset;
+        }
+        let end = ProviderRequest {
+            version: PROVIDER_VERSION,
+            op: "put-end".to_owned(),
+            content_id: Some(id.clone()),
+            offset,
+            length: 0,
+            total: bytes.len() as u64,
+        };
+        let body = serde_json::to_vec(&end).map_err(|error| transport("encode put-end", error))?;
+        write_frame(&mut stream, &body)?;
+        let (status, reply, _) = read_reply(&mut stream)?;
+        let _ = stream.shutdown(Shutdown::Both);
+        match (status, reply.detail.as_deref()) {
+            (OK, Some("already")) => Ok(Some(Stored::AlreadyPresent)),
+            (OK, _) => Ok(Some(Stored::Added)),
+            (_, detail) => Err(VfsError::Transport(format!(
+                "{}: {}",
+                self.name,
+                detail.unwrap_or("provider failed the streamed write")
+            ))),
+        }
+    }
+
+    fn put_whole(&self, id: &ContentId, bytes: &[u8]) -> Result<Stored, VfsError> {
+        let mut stream = dial(&self.endpoint, self.timeout)?;
+        let request = ProviderRequest {
+            version: PROVIDER_VERSION,
+            op: "put".to_owned(),
+            content_id: Some(id.clone()),
+            offset: 0,
+            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            total: bytes.len() as u64,
+        };
+        let body = serde_json::to_vec(&request).map_err(|error| transport("encode put", error))?;
+        write_frame(&mut stream, &body)?;
+        write_frame(&mut stream, bytes)?;
+        let (status, reply, _) = read_reply(&mut stream)?;
+        let _ = stream.shutdown(Shutdown::Both);
+        match (status, reply.detail.as_deref()) {
+            (OK, Some("already")) => Ok(Stored::AlreadyPresent),
+            (OK, _) => Ok(Stored::Added),
+            (_, detail) => Err(VfsError::Transport(format!(
+                "{}: {}",
+                self.name,
+                detail.unwrap_or("provider failed the write")
+            ))),
+        }
+    }
 }
 
 fn dial(endpoint: &str, timeout: Duration) -> Result<TcpStream, VfsError> {
@@ -504,33 +940,17 @@ impl Replica for ProviderReplica {
     }
 
     fn put(&self, id: &ContentId, bytes: &[u8]) -> Result<Stored, VfsError> {
-        if bytes.len() as u64 > MAX_CONTENT_BYTES {
-            return Err(VfsError::Transport(format!(
-                "{} bytes exceeds the {MAX_CONTENT_BYTES} byte provider limit",
+        match self.put_chunked(id, bytes) {
+            Ok(Some(stored)) => Ok(stored),
+            // Compatibility with a provider that predates chunked `put-*`.
+            // Small objects keep the original one-frame write; large objects
+            // still fail its own frame bound rather than being silently cut.
+            Ok(None) if bytes.len() as u64 <= MAX_CONTENT_BYTES => self.put_whole(id, bytes),
+            Ok(None) => Err(VfsError::Transport(format!(
+                "{} bytes exceeds the {MAX_CONTENT_BYTES} byte legacy provider limit",
                 bytes.len()
-            )));
-        }
-        let mut stream = dial(&self.endpoint, self.timeout)?;
-        let request = ProviderRequest {
-            version: PROVIDER_VERSION,
-            op: "put".to_owned(),
-            content_id: Some(id.clone()),
-            offset: 0,
-            length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        };
-        let body = serde_json::to_vec(&request).map_err(|error| transport("encode put", error))?;
-        write_frame(&mut stream, &body)?;
-        write_frame(&mut stream, bytes)?;
-        let (status, reply, _) = read_reply(&mut stream)?;
-        let _ = stream.shutdown(Shutdown::Both);
-        match (status, reply.detail.as_deref()) {
-            (OK, Some("already")) => Ok(Stored::AlreadyPresent),
-            (OK, _) => Ok(Stored::Added),
-            (_, detail) => Err(VfsError::Transport(format!(
-                "{}: {}",
-                self.name,
-                detail.unwrap_or("provider failed the write")
             ))),
+            Err(error) => Err(error),
         }
     }
 
@@ -685,6 +1105,7 @@ mod tests {
                 content_id: None,
                 offset: 0,
                 length: 0,
+                total: 0,
             };
             let body = serde_json::to_vec(&request).unwrap();
             write_frame(&mut stream, &body).unwrap();
@@ -695,5 +1116,76 @@ mod tests {
                 "the refusal names the disagreement"
             );
         });
+    }
+    #[test]
+    fn a_provider_streams_chunked_put_and_resumes_after_disconnect() {
+        let temp = tempfile::tempdir().unwrap();
+        let shelf = mirror(temp.path());
+        let bytes: Vec<u8> = (0..(CHUNK_BYTES as usize * 2 + 17))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let id = ContentId::from_bytes(&bytes);
+        let server = ProviderServer::bind("127.0.0.1:0").unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        thread::scope(|scope| {
+            let answering = scope.spawn(|| server.serve_n(&shelf, 3).unwrap());
+            // Start the upload, stage half, then drop the connection. The
+            // provider must keep the partial file and report its offset.
+            let mut stream = dial(&endpoint, Duration::from_secs(20)).unwrap();
+            let begin = ProviderRequest {
+                version: PROVIDER_VERSION,
+                op: "put-begin".to_owned(),
+                content_id: Some(id.clone()),
+                offset: 0,
+                length: 0,
+                total: bytes.len() as u64,
+            };
+            write_frame(&mut stream, &serde_json::to_vec(&begin).unwrap()).unwrap();
+            let (status, reply, _) = read_reply(&mut stream).unwrap();
+            assert_eq!(status, OK);
+            assert_eq!(reply.offset, 0);
+            let first = CHUNK_BYTES as usize;
+            let chunk = ProviderRequest {
+                version: PROVIDER_VERSION,
+                op: "put-chunk".to_owned(),
+                content_id: Some(id.clone()),
+                offset: 0,
+                length: first as u32,
+                total: bytes.len() as u64,
+            };
+            write_frame(&mut stream, &serde_json::to_vec(&chunk).unwrap()).unwrap();
+            write_frame(&mut stream, &bytes[..first]).unwrap();
+            let (status, reply, _) = read_reply(&mut stream).unwrap();
+            assert_eq!(status, OK);
+            assert_eq!(reply.offset, first as u64);
+            drop(stream);
+
+            // A fresh connection resumes at the staged offset and finishes.
+            let client = ProviderReplica::connect(&endpoint).unwrap();
+            assert_eq!(client.put(&id, &bytes).unwrap(), Stored::Added);
+            assert_eq!(answering.join().unwrap(), 3);
+        });
+        assert_eq!(shelf.fetch(&id, 0).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_streamed_upload_with_wrong_bytes_is_refused_and_not_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let shelf = mirror(temp.path());
+        let expected = b"the content the id names";
+        let id = ContentId::from_bytes(expected);
+        let wrong = b"the content that was actually sent";
+        let server = ProviderServer::bind("127.0.0.1:0").unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        thread::scope(|scope| {
+            scope.spawn(|| server.serve_n(&shelf, 2).unwrap());
+            let client = ProviderReplica::connect(&endpoint).unwrap();
+            let error = client.put_chunked(&id, wrong).unwrap_err();
+            assert!(format!("{error}").contains("hash"), "{error}");
+        });
+        assert!(
+            shelf.fetch(&id, 0).is_err(),
+            "nothing may be published under the expected id"
+        );
     }
 }

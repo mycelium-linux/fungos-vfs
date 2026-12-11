@@ -86,6 +86,16 @@ pub trait Replica: Send + Sync {
     /// File the bytes under their own digest. Must be idempotent.
     fn put(&self, id: &ContentId, bytes: &[u8]) -> Result<Stored, VfsError>;
 
+    /// File content already staged at `source` under its own digest.
+    ///
+    /// The default keeps the old whole-object contract for adapters that can
+    /// only accept a slice. [`DiskReplica`] overrides it with a bounded stream
+    /// copy so a large object never has to exist twice in memory.
+    fn put_from_path(&self, id: &ContentId, source: &Path) -> Result<Stored, VfsError> {
+        let bytes = fs::read(source)?;
+        self.put(id, &bytes)
+    }
+
     /// Whether writing here is allowed. A read-only replica is a peer's copy.
     fn writable(&self) -> bool {
         true
@@ -355,6 +365,59 @@ impl Replica for DiskReplica {
         fs::write(&temporary, bytes)?;
         fs::rename(&temporary, &path)?;
         Ok(Stored::Added)
+    }
+
+    /// Stream a staged object into the replica's own temporary file, hashing as
+    /// it goes, then atomically rename the verified bytes into place. The copy
+    /// buffer is bounded; the source object is never read into one allocation.
+    fn put_from_path(&self, id: &ContentId, source: &Path) -> Result<Stored, VfsError> {
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let path = self.path_for(id);
+        if path.is_file() {
+            return Ok(Stored::AlreadyPresent);
+        }
+        let Some(parent) = path.parent() else {
+            return Err(VfsError::InvalidPath(path.display().to_string()));
+        };
+        fs::create_dir_all(parent)?;
+        let temporary = parent.join(format!(
+            ".{}.{}.{}",
+            id.hex(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<Stored, VfsError> {
+            let mut input = fs::File::open(source)?;
+            let mut output = fs::File::create(&temporary)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                use std::io::Read as _;
+                let read = input.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                use std::io::Write as _;
+                output.write_all(&buffer[..read])?;
+            }
+            output.sync_all()?;
+            let actual = format!("blake3:{}", hasher.finalize().to_hex());
+            if actual != id.0 {
+                return Err(VfsError::InvalidContentId(format!(
+                    "{} holds bytes that hash to {actual}",
+                    source.display()
+                )));
+            }
+            fs::rename(&temporary, &path)?;
+            Ok(Stored::Added)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
 
     fn writable(&self) -> bool {
