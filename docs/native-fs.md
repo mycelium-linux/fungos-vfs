@@ -99,6 +99,24 @@ whole object; once published, reads use verified bounded ranges. Metadata-only
 free space before starting a cold fetch. Dirty, pinned, leased, and
 last-independent-replica content remains protected by the VFS policy.
 
+## Transient gateway placement
+
+`fungos-vfs` has a discovery model (`placement` module) that separates durable
+storage from ephemeral hydration/upload gateways:
+
+- `StorageProfile::Durable` may contribute to a durable receipt quorum.
+- `StorageProfile::TransientGateway` is capacity and hot-cache only; it never
+  counts toward durability.
+- A thin client selects only an exact-tenant, unexpired, capacity-admitted
+  record, preferring its own zone and then an authorized durable fallback.
+- Records carry only an endpoint and a Geode credential reference; object-store
+  credentials are not placed on compute clients.
+- `UploadJournal` distinguishes staged, uploaded, independent readback-verified,
+  and failed entries. A transient gateway readback or a local-only write is not
+  a durable acknowledgment.
+
+This is a model/test increment; no live R2/S3 or Boat credential is used here.
+
 ## Current limits
 
 - namespaces are flat VFS paths; ancestors are synthesized

@@ -20,6 +20,7 @@ pub mod mycelium_authz;
 mod path;
 mod pi;
 mod piece;
+mod placement;
 mod policy;
 mod project;
 mod projector;
@@ -61,6 +62,10 @@ pub use pi::{ImportReport, import as import_pi, import_incremental as import_pi_
 pub use piece::{
     FetchPolicy, Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, VerifiedRanges,
     empty_have, fetch, fetch_multi,
+};
+pub use placement::{
+    GatewayServiceRecord, SelectedGateway, StorageProfile, UploadDestination, UploadJournal,
+    UploadJournalEntry, UploadState, durable_storage_domains, select_gateway,
 };
 pub use policy::{PathClass, PathPolicy};
 pub use project::{ProjectReport, WorktreeRef, attach as attach_project, list as list_projects};
