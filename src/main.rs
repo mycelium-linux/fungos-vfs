@@ -288,7 +288,7 @@ enum Command {
     },
     /// The build cache: content this root may forget.
     Cache {
-        /// `put`, `ls`, `pin`, `unpin`, or `evict`.
+        /// `put`, `ls`, `pin`, `unpin`, `evict`, `pressure`, or `policy`.
         mode: String,
         /// The file to file, for `put`.
         file: Option<PathBuf>,
@@ -1040,10 +1040,37 @@ fn run() -> anyhow::Result<()> {
                     serde_json::json!({
                         "evicted": vfs.evict_cache_to(max)?,
                         "cached_bytes": vfs.cached_bytes()?,
+                        "held_bytes": vfs.held_bytes()?,
                     })
                 );
             }
-            other => anyhow::bail!("cache mode must be put, ls, pin, unpin or evict, not {other}"),
+            "pressure" => {
+                let max =
+                    max_bytes.ok_or_else(|| anyhow::anyhow!("cache pressure needs --max-bytes"))?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "evicted": vfs.evict_budget_to(max)?,
+                        "held_bytes": vfs.held_bytes()?,
+                        "cached_bytes": vfs.cached_bytes()?,
+                    })
+                );
+            }
+            "policy" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "policy": vfs.storage_policy(),
+                        "held_bytes": vfs.held_bytes()?,
+                        "cached_bytes": vfs.cached_bytes()?,
+                        "cache_bytes": vfs.cache_bytes()?,
+                        "retirement": vfs.retirement_readiness()?,
+                    }))?
+                );
+            }
+            other => anyhow::bail!(
+                "cache mode must be put, ls, pin, unpin, evict, pressure or policy, not {other}"
+            ),
         },
         Command::Replica {
             mode,

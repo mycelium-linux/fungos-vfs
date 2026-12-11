@@ -48,6 +48,21 @@ pub enum VfsError {
     SnapshotRefused { pending: usize },
     #[error("node is a pull-through cache; writes are disabled")]
     ReadOnly,
+    /// The byte budget cannot be met without evicting protected content.
+    #[error(
+        "storage backpressure: used {used} + requested {requested} exceeds {limit} bytes          (low watermark {low}, reserved {reserved}): {detail}"
+    )]
+    StorageBackpressure {
+        used: u64,
+        requested: u64,
+        limit: u64,
+        low: u64,
+        reserved: u64,
+        detail: String,
+    },
+    /// Scale-down drain prerequisites are not satisfied.
+    #[error("retirement refused: {detail}")]
+    RetirementRefused { detail: String },
     #[error("access denied for {resource}: {reason}")]
     AccessDenied { resource: String, reason: String },
     /// Deployment configuration is missing or unusable. Distinct from
@@ -395,19 +410,98 @@ mod writer_tests {
     }
 }
 
+/// A fail-closed answer to "may this node retire/scale down now?".
+///
+/// The drain owner must still flush the VFS and Records outboxes and withdraw
+/// its lease. This report gives it the exact local evidence: the sync watermark,
+/// remaining outbox rows, active leases, unresolved divergences, and any present
+/// content without an independent verified durable receipt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetirementReadiness {
+    pub can_retire: bool,
+    pub pending_ops: usize,
+    pub active_leases: usize,
+    pub divergences: usize,
+    pub held_bytes: u64,
+    pub watermark: crate::SyncCursor,
+    pub unprotected_present: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LodPolicy {
+    /// Legacy cache-class ceiling, retained for callers that only set this.
     pub max_cache_bytes: u64,
     pub evict_after_write: bool,
+    /// Start reclaiming above this many tracked bytes.
+    pub high_watermark_bytes: u64,
+    /// Reclaim down to this many tracked bytes.
+    pub low_watermark_bytes: u64,
+    /// Headroom reserved for unsynced writes; eviction must not consume it.
+    pub reserved_dirty_bytes: u64,
+    /// Headroom reserved for streamed staging and interrupted transfers.
+    pub reserved_staging_bytes: u64,
+    /// Objects used more recently than this are kept even under pressure.
+    pub keep_recent_ms: i64,
 }
 
 impl Default for LodPolicy {
     fn default() -> Self {
+        let high = 8 * 1024 * 1024 * 1024;
         Self {
-            max_cache_bytes: 8 * 1024 * 1024 * 1024,
+            max_cache_bytes: high,
             evict_after_write: false,
+            high_watermark_bytes: high,
+            low_watermark_bytes: 6 * 1024 * 1024 * 1024,
+            reserved_dirty_bytes: 64 * 1024 * 1024,
+            reserved_staging_bytes: 64 * 1024 * 1024,
+            keep_recent_ms: 5 * 60 * 1000,
         }
     }
+}
+
+impl LodPolicy {
+    /// Per-node policy from the environment. Explicit zero means zero.
+    pub fn from_environment() -> Self {
+        let mut policy = Self::default();
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_MAX_BYTES") {
+            policy.max_cache_bytes = value;
+            policy.high_watermark_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_HIGH_BYTES") {
+            policy.high_watermark_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_LOW_BYTES") {
+            policy.low_watermark_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_RESERVED_DIRTY_BYTES") {
+            policy.reserved_dirty_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_RESERVED_STAGING_BYTES") {
+            policy.reserved_staging_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_KEEP_RECENT_MS") {
+            policy.keep_recent_ms = i64::try_from(value).unwrap_or(i64::MAX);
+        }
+        policy.high_watermark_bytes = policy.high_watermark_bytes.max(policy.low_watermark_bytes);
+        policy
+    }
+
+    #[must_use]
+    pub fn high(&self) -> u64 {
+        self.high_watermark_bytes.max(self.max_cache_bytes)
+    }
+
+    #[must_use]
+    pub fn low(&self) -> u64 {
+        self.low_watermark_bytes.min(self.high())
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 /// The identity and clock reading stamped on one write.
@@ -606,6 +700,7 @@ pub struct Vfs {
     /// changes when that mapping can change, so a stale handle is refused
     /// instead of resolved against whatever took the inode's place.
     generation: u64,
+    storage_policy: LodPolicy,
 }
 
 impl Vfs {
@@ -656,6 +751,7 @@ impl Vfs {
             store: String::new(),
             namespace,
             generation: 0,
+            storage_policy: LodPolicy::from_environment(),
         };
         let mut vfs = vfs;
         vfs.migrate()?;
@@ -685,6 +781,234 @@ impl Vfs {
     pub fn role(&self) -> NodeRole {
         self.role
     }
+
+    /// The per-node storage policy, including watermarks and reservations.
+    #[must_use]
+    pub fn storage_policy(&self) -> LodPolicy {
+        self.storage_policy
+    }
+
+    /// Replace the policy for this process and this root. The next write or
+    /// hydration enforces it; no bytes are touched here.
+    pub fn set_storage_policy(&mut self, policy: LodPolicy) {
+        self.storage_policy = policy;
+    }
+
+    /// Unique bytes this root currently claims in the shared store.
+    ///
+    /// A content id named by both a namespace entry and a cache entry is one
+    /// object, so the union counts it once. Metadata placeholders claim no
+    /// bytes and are not counted.
+    pub fn held_bytes(&self) -> Result<u64, VfsError> {
+        let bytes: i64 = self.db.query_row(
+            "WITH held(content_id,size) AS (
+               SELECT content_id,size FROM files WHERE hydration='present'
+               UNION
+               SELECT content_id,size FROM cache
+             ) SELECT COALESCE(SUM(size),0) FROM held",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// Evict clean, independently durable content until tracked bytes fit.
+    ///
+    /// Dirty writes, active leases, pins, and content without a current
+    /// independent verified receipt are never victims. Recent objects are kept
+    /// by `keep_recent_ms`. If those protections make the target unreachable,
+    /// this returns [`VfsError::StorageBackpressure`] and changes nothing else.
+    pub fn evict_budget_to(&self, target: u64) -> Result<usize, VfsError> {
+        let policy = self.storage_policy;
+        let mut evicted = 0usize;
+        loop {
+            let total = self.held_bytes()?;
+            if total <= target {
+                return Ok(evicted);
+            }
+            let now = now_ms();
+            let candidates: Vec<(String, String, u64, i64, String)> = {
+                let mut statement = self.db.prepare(
+                    "SELECT kind,content_id,size,used,path FROM (
+                       SELECT 'cache' AS kind,content_id,size,last_used_ms AS used,path
+                         FROM cache WHERE pinned=0
+                       UNION ALL
+                       SELECT 'file' AS kind,f.content_id,f.size,f.updated_at_ms AS used,f.path
+                         FROM files f
+                        WHERE f.hydration='present' AND f.pinned=0
+                          AND NOT EXISTS(SELECT 1 FROM leases l
+                                         WHERE l.path=f.path AND l.expires_at_ms>?1)
+                          AND NOT EXISTS(SELECT 1 FROM sync_queue q
+                                         WHERE q.path=f.path)
+                     ) ORDER BY used, kind, path",
+                )?;
+                let rows = statement.query_map(params![now], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut victim = None;
+            for (kind, content_id, size, used, path) in candidates {
+                if policy.keep_recent_ms > 0 && now.saturating_sub(used) < policy.keep_recent_ms {
+                    continue;
+                }
+                let id = ContentId(content_id.clone());
+                if !self.has_independent_verified_receipt(&id, size)? {
+                    continue;
+                }
+                victim = Some((kind, content_id, path));
+                break;
+            }
+            let Some((kind, content_id, path)) = victim else {
+                return Err(VfsError::StorageBackpressure {
+                    used: total,
+                    requested: 0,
+                    limit: policy.high(),
+                    low: policy.low(),
+                    reserved: policy
+                        .reserved_dirty_bytes
+                        .saturating_add(policy.reserved_staging_bytes),
+                    detail: format!(
+                        "cannot reach {target} bytes without evicting dirty, active, pinned, recent, or last durable content"
+                    ),
+                });
+            };
+            match kind.as_str() {
+                "cache" => {
+                    self.db
+                        .execute("DELETE FROM cache WHERE content_id=?1", params![content_id])?;
+                }
+                "file" => {
+                    // The namespace row and its metadata stay; only the local
+                    // bytes become a placeholder, so swarm rehydration can
+                    // restore the file at the same path.
+                    self.db.execute(
+                        "UPDATE files SET hydration='placeholder' WHERE path=?1",
+                        params![path],
+                    )?;
+                }
+                _ => {}
+            }
+            evicted += 1;
+        }
+    }
+
+    /// Refuse a write or hydration that cannot fit the node's byte policy.
+    ///
+    /// This is the typed backpressure boundary: callers can distinguish a full
+    /// node from a corrupt write or an authorization failure. The operation is
+    /// attempted only after enough clean, durable content has been evicted.
+    pub fn ensure_storage_headroom(&self, requested: u64) -> Result<(), VfsError> {
+        let policy = self.storage_policy;
+        let high = policy.high();
+        if high == 0 {
+            return Ok(());
+        }
+        let reserved = policy
+            .reserved_dirty_bytes
+            .saturating_add(policy.reserved_staging_bytes);
+        let limit = high.saturating_sub(reserved);
+        let used = self.held_bytes()?;
+        if used.saturating_add(requested) <= limit {
+            return Ok(());
+        }
+        let target = policy.low().min(limit).saturating_sub(requested);
+        self.evict_budget_to(target)?;
+        let used = self.held_bytes()?;
+        if used.saturating_add(requested) > limit {
+            return Err(VfsError::StorageBackpressure {
+                used,
+                requested,
+                limit,
+                low: policy.low(),
+                reserved,
+                detail: "no unprotected victim can make room".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Inspect the local prerequisites for retirement without changing state.
+    ///
+    /// This does not claim the Records outbox is flushed: it reports this VFS's
+    /// outbox and watermark so the drain owner can join them to the Records
+    /// watermark. Any pending op, active lease, unresolved divergence, or
+    /// present file without a current independent verified receipt makes the
+    /// answer `can_retire=false` and [`Self::assert_retirement_ready`] refuses.
+    pub fn retirement_readiness(&self) -> Result<RetirementReadiness, VfsError> {
+        let pending_ops = self.pending(usize::MAX)?.len();
+        let now = now_ms();
+        let active_leases: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM leases WHERE expires_at_ms>?1",
+            params![now],
+            |row| row.get(0),
+        )?;
+        let divergences = self.divergences()?.len();
+        let mut unprotected_present = Vec::new();
+        for entry in self.list("")? {
+            if entry.hydration != Hydration::Present {
+                continue;
+            }
+            if !self.has_independent_verified_receipt(&entry.content_id, entry.size)? {
+                unprotected_present.push(entry.path);
+            }
+        }
+        // A pinned cache entry is a promise to keep the artifact even though
+        // it has no namespace path. It needs the same independent receipt;
+        // unpinned cache is disposable by definition.
+        for entry in self.cache_entries()? {
+            if entry.pinned
+                && !self.has_independent_verified_receipt(&entry.content_id, entry.size)?
+            {
+                unprotected_present.push(format!("cache:{}", entry.path));
+            }
+        }
+        let mut reasons = Vec::new();
+        if pending_ops > 0 {
+            reasons.push(format!("{pending_ops} VFS ops still in the outbox"));
+        }
+        if active_leases > 0 {
+            reasons.push(format!("{active_leases} active lease(s)"));
+        }
+        if divergences > 0 {
+            reasons.push(format!("{divergences} unresolved divergence(s)"));
+        }
+        if !unprotected_present.is_empty() {
+            reasons.push(format!(
+                "{} present file(s) lack an independent verified receipt",
+                unprotected_present.len()
+            ));
+        }
+        Ok(RetirementReadiness {
+            can_retire: reasons.is_empty(),
+            pending_ops,
+            active_leases: active_leases as usize,
+            divergences,
+            held_bytes: self.held_bytes()?,
+            watermark: self.sync_cursor()?,
+            unprotected_present,
+            reasons,
+        })
+    }
+
+    /// Refuse retirement unless every local drain prerequisite is satisfied.
+    pub fn assert_retirement_ready(&self) -> Result<RetirementReadiness, VfsError> {
+        let report = self.retirement_readiness()?;
+        if report.can_retire {
+            Ok(report)
+        } else {
+            Err(VfsError::RetirementRefused {
+                detail: report.reasons.join("; "),
+            })
+        }
+    }
+
     /// The logical namespace this root is bound to for authorization.
     pub fn namespace(&self) -> &str {
         &self.namespace
@@ -1218,6 +1542,13 @@ impl Vfs {
                 }
             }
         }
+        let prospective = ContentId::from_bytes(bytes);
+        let additional = if self.blobs.has(&prospective) {
+            0
+        } else {
+            bytes.len() as u64
+        };
+        self.ensure_storage_headroom(additional)?;
         let content_id = self.blobs.put(bytes)?;
         let version = self.next_version(&path)?;
         let now = now_ms();
@@ -1319,10 +1650,16 @@ impl Vfs {
         if ContentId::from_bytes(bytes) != entry.content_id {
             return Err(VfsError::InvalidContentId(entry.content_id.to_string()));
         }
+        let additional = if self.blobs.has(&entry.content_id) {
+            0
+        } else {
+            bytes.len() as u64
+        };
+        self.ensure_storage_headroom(additional)?;
         self.blobs.put_verified(bytes)?;
         self.db.execute(
-            "UPDATE files SET hydration='present' WHERE path=?1",
-            params![path],
+            "UPDATE files SET hydration='present',updated_at_ms=?2 WHERE path=?1",
+            params![path, now_ms()],
         )?;
         self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))
     }
@@ -1371,7 +1708,12 @@ impl Vfs {
         if entry.hydration == Hydration::Placeholder {
             return Err(VfsError::NotHydrated(entry.content_id.to_string()));
         }
-        self.blobs.get(&entry.content_id)
+        let bytes = self.blobs.get(&entry.content_id)?;
+        let _ = self.db.execute(
+            "UPDATE files SET updated_at_ms=?2 WHERE path=?1",
+            params![entry.path, now_ms()],
+        );
+        Ok(bytes)
     }
 
     pub fn file(&self, path: &str) -> Result<Option<FileEntry>, VfsError> {
@@ -2404,6 +2746,13 @@ impl Vfs {
         if self.role == NodeRole::Cache {
             return Err(VfsError::ReadOnly);
         }
+        let prospective = ContentId::from_bytes(bytes);
+        let additional = if self.blobs.has(&prospective) {
+            0
+        } else {
+            bytes.len() as u64
+        };
+        self.ensure_storage_headroom(additional)?;
         let content_id = self.blobs.put(bytes)?;
         let now = now_ms();
         self.db.execute(
@@ -3844,5 +4193,246 @@ mod tests {
         drop(legacy);
         let mut legacy = Vfs::open_with(&root, NodeRole::Full, Some(&cas)).unwrap();
         assert_eq!(legacy.get("notes/a.md").unwrap(), bytes);
+    }
+
+    fn tight_policy(high: u64, low: u64) -> LodPolicy {
+        LodPolicy {
+            max_cache_bytes: high,
+            evict_after_write: false,
+            high_watermark_bytes: high,
+            low_watermark_bytes: low,
+            reserved_dirty_bytes: 0,
+            reserved_staging_bytes: 0,
+            keep_recent_ms: 0,
+        }
+    }
+
+    fn independent_receipt(vfs: &Vfs, id: &ContentId, size: u64) {
+        vfs.record_replica_receipt_with(id, "remote", size, "remote", "remote-domain")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_bounded_cache_evicts_lru_to_the_low_watermark() {
+        let (_temp, mut vfs) = workspace();
+        let first = vfs
+            .put_cache("target/one", &vec![1u8; 1000], "application/octet-stream")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let second = vfs
+            .put_cache("target/two", &vec![2u8; 1000], "application/octet-stream")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let third = vfs
+            .put_cache("target/three", &vec![3u8; 1000], "application/octet-stream")
+            .unwrap();
+        for id in [&first, &second, &third] {
+            independent_receipt(&vfs, id, 1000);
+        }
+        assert_eq!(vfs.held_bytes().unwrap(), 3000);
+
+        // 4000 would cross 3500; reclaim to 2500 minus the incoming 1000, so
+        // two oldest entries go and the recent one plus the new one stay.
+        vfs.set_storage_policy(tight_policy(3500, 2500));
+        let fourth = vfs
+            .put_cache("target/four", &vec![4u8; 1000], "application/octet-stream")
+            .unwrap();
+        let left: Vec<ContentId> = vfs
+            .cache_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.content_id)
+            .collect();
+        assert_eq!(left.len(), 2);
+        assert!(left.contains(&third), "the recent object is kept");
+        assert!(left.contains(&fourth), "the new object was admitted");
+        assert!(!left.contains(&first) && !left.contains(&second));
+        assert_eq!(vfs.held_bytes().unwrap(), 2000);
+    }
+
+    #[test]
+    fn exhaustion_refuses_a_write_before_it_lands() {
+        let (_temp, mut vfs) = workspace();
+        vfs.set_storage_policy(tight_policy(500, 0));
+        let error = vfs
+            .put_cache(
+                "target/too-big",
+                &vec![4u8; 1000],
+                "application/octet-stream",
+            )
+            .unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert_eq!(vfs.held_bytes().unwrap(), 0);
+        assert!(vfs.cache_entries().unwrap().is_empty());
+
+        let error = vfs
+            .put(
+                "notes/too-big.bin",
+                &vec![5u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert!(vfs.file("notes/too-big.bin").unwrap().is_none());
+    }
+
+    #[test]
+    fn namespace_eviction_preserves_metadata_and_hydrates_again() {
+        let (_temp, mut vfs) = workspace();
+        let bytes = vec![7u8; 4096];
+        let entry = vfs
+            .put(
+                "notes/big.bin",
+                &bytes,
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &entry.content_id, entry.size);
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(1000, 0));
+        assert_eq!(vfs.evict_budget_to(0).unwrap(), 1);
+        let placeholder = vfs.file("notes/big.bin").unwrap().unwrap();
+        assert_eq!(placeholder.hydration, Hydration::Placeholder);
+        assert_eq!(placeholder.size, bytes.len() as u64);
+        assert_eq!(placeholder.media_type, "application/octet-stream");
+        assert!(matches!(
+            vfs.get("notes/big.bin"),
+            Err(VfsError::NotHydrated(_))
+        ));
+
+        // The watermark policy only refuses the new bytes while they do not
+        // fit; once there is room the same path rehydrates from CAS.
+        vfs.set_storage_policy(tight_policy(10_000, 0));
+        vfs.hydrate("notes/big.bin", &bytes).unwrap();
+        assert_eq!(vfs.get("notes/big.bin").unwrap(), bytes);
+        assert_eq!(vfs.held_bytes().unwrap(), 4096);
+    }
+
+    #[test]
+    fn dirty_unacknowledged_content_is_not_evicted() {
+        let (_temp, mut vfs) = workspace();
+        let entry = vfs
+            .put(
+                "notes/dirty.bin",
+                &vec![9u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &entry.content_id, entry.size);
+        vfs.set_storage_policy(tight_policy(1000, 0));
+        let error = vfs.evict_budget_to(0).unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert_eq!(vfs.get("notes/dirty.bin").unwrap(), vec![9u8; 1000]);
+
+        let pending = vfs.pending(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        vfs.ack(&[pending[0].id]).unwrap();
+        assert_eq!(vfs.evict_budget_to(0).unwrap(), 1);
+        assert_eq!(
+            vfs.file("notes/dirty.bin").unwrap().unwrap().hydration,
+            Hydration::Placeholder
+        );
+    }
+
+    #[test]
+    fn pinned_leased_and_unbacked_content_fail_closed_under_pressure() {
+        let (_temp, mut vfs) = workspace();
+        let pinned = vfs
+            .put(
+                "notes/pinned.bin",
+                &vec![1u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        vfs.set_pinned("notes/pinned.bin", true).unwrap();
+        independent_receipt(&vfs, &pinned.content_id, pinned.size);
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(500, 0));
+        assert!(matches!(
+            vfs.evict_budget_to(0),
+            Err(VfsError::StorageBackpressure { .. })
+        ));
+        assert_eq!(vfs.get("notes/pinned.bin").unwrap(), vec![1u8; 1000]);
+        vfs.set_storage_policy(tight_policy(10_000, 0));
+
+        let leased = vfs
+            .put(
+                "notes/leased.bin",
+                &vec![2u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &leased.content_id, leased.size);
+        vfs.lease("notes/leased.bin", "builder", 60_000).unwrap();
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(2500, 0));
+        assert!(matches!(
+            vfs.evict_budget_to(0),
+            Err(VfsError::StorageBackpressure { .. })
+        ));
+        assert_eq!(vfs.get("notes/leased.bin").unwrap(), vec![2u8; 1000]);
+        vfs.release("notes/leased.bin", "builder").unwrap();
+        vfs.set_storage_policy(tight_policy(10_000, 0));
+
+        let unbacked = vfs
+            .put(
+                "notes/unbacked.bin",
+                &vec![3u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(4000, 0));
+        // The unbacked entry has no independent receipt; the other two remain
+        // protected by pin/lease, so the pressure is refused rather than
+        // deleting the only durable copy.
+        vfs.lease("notes/leased.bin", "builder", 60_000).unwrap();
+        let error = vfs.evict_budget_to(0).unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert!(vfs.file("notes/unbacked.bin").unwrap().is_some());
+        assert_eq!(unbacked.size, 1000);
+    }
+
+    #[test]
+    fn retirement_refuses_pending_outbox_and_accepts_a_verified_watermark() {
+        let (_temp, mut vfs) = workspace();
+        let entry = vfs
+            .put(
+                "notes/retire.bin",
+                b"keep me",
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &entry.content_id, entry.size);
+        let before = vfs.retirement_readiness().unwrap();
+        assert!(!before.can_retire);
+        assert_eq!(before.pending_ops, 1);
+        assert!(matches!(
+            vfs.assert_retirement_ready(),
+            Err(VfsError::RetirementRefused { .. })
+        ));
+
+        let pending = vfs.pending(10).unwrap();
+        vfs.ack(&[pending[0].id]).unwrap();
+        let after = vfs.retirement_readiness().unwrap();
+        assert!(after.can_retire, "reasons: {:?}", after.reasons);
+        assert_eq!(after.pending_ops, 0);
+        assert_eq!(after.held_bytes, 7);
+        vfs.assert_retirement_ready().unwrap();
     }
 }

@@ -440,7 +440,29 @@ a fact:
 
 ```text
 cache: target/      stored in the CAS, never versioned, evictable
+
+### Bounded storage and drain readiness
+
+A node's storage policy is configurable from the environment:
+
+```sh
+FUNGOS_VFS_STORAGE_MAX_BYTES=2000000000
+FUNGOS_VFS_STORAGE_HIGH_BYTES=1800000000
+FUNGOS_VFS_STORAGE_LOW_BYTES=1400000000
+FUNGOS_VFS_STORAGE_RESERVED_DIRTY_BYTES=67108864
+FUNGOS_VFS_STORAGE_RESERVED_STAGING_BYTES=67108864
+FUNGOS_VFS_STORAGE_KEEP_RECENT_MS=300000
 ```
+
+`fungos-vfs cache policy` reports the active watermarks, held bytes, and
+`retirement_readiness`. `cache pressure --max-bytes N` runs the unified
+namespace+cache eviction pass. Under pressure, dirty/unacknowledged writes,
+active leases, pins, recent objects, and content without a current independent
+verified receipt are never evicted; if no safe victim exists the operation
+returns typed `StorageBackpressure` rather than deleting the last copy. Evicting
+a namespace file writes a placeholder, so the same path can be swarm-hydrated
+again. `retirement_readiness` refuses scale-down while the VFS outbox, active
+leases, unresolved divergences, or unprotected present/pinned content remain.
 
 | | `Git` | `Blob` | `Cache` | `Exclude` |
 |---|---|---|---|---|
