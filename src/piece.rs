@@ -17,6 +17,15 @@
 //! our `ContentId` byte for byte), and matching the chunk size means a UnixFS
 //! producer could become one more [`PieceSource`] without changing this module.
 
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ContentId;
@@ -127,6 +136,16 @@ impl Manifest {
 /// Deliberately per-piece rather than per-file: a source may hold only part of a
 /// blob, which is the whole point.
 pub trait PieceSource: Send + Sync {
+    fn name(&self) -> &str {
+        "source"
+    }
+
+    /// A hint for rarest-first ordering. It is never authority: every returned
+    /// piece is still length- and BLAKE3-checked against the manifest.
+    fn has(&self, _piece: &Piece) -> bool {
+        true
+    }
+
     fn piece(&self, piece: &Piece) -> Result<Vec<u8>, String>;
 }
 
@@ -196,6 +215,315 @@ pub fn fetch(
     Ok(out)
 }
 
+/// Persisted bitset of pieces that have been independently verified.
+///
+/// The bitmap is metadata only; the caller keeps the bytes (`Have`) separately.
+/// It is serializable so a later process can resume without re-fetching pieces
+/// that already passed their per-piece digest check.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedRanges {
+    pub content_id: ContentId,
+    pub size: u64,
+    pub piece_size: u32,
+    bits: Vec<u8>,
+}
+
+impl VerifiedRanges {
+    #[must_use]
+    pub fn for_manifest(manifest: &Manifest) -> Self {
+        Self {
+            content_id: manifest.content_id.clone(),
+            size: manifest.size,
+            piece_size: manifest.piece_size,
+            bits: vec![0u8; manifest.pieces.len().div_ceil(8)],
+        }
+    }
+
+    pub fn from_have(manifest: &Manifest, have: &Have) -> Self {
+        let mut ranges = Self::for_manifest(manifest);
+        for (index, piece) in have.iter().enumerate() {
+            if piece.is_some() {
+                ranges.mark(index);
+            }
+        }
+        ranges
+    }
+
+    pub fn is_verified(&self, index: usize) -> bool {
+        self.bits
+            .get(index / 8)
+            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+    }
+
+    pub fn mark(&mut self, index: usize) {
+        if let Some(byte) = self.bits.get_mut(index / 8) {
+            *byte |= 1 << (index % 8);
+        }
+    }
+
+    pub fn marked(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum()
+    }
+}
+
+/// Bounds for a multi-source piece fetch.
+#[derive(Clone, Copy, Debug)]
+pub struct FetchPolicy {
+    /// Maximum pieces in flight across all peers.
+    pub max_inflight: usize,
+    /// Maximum in-flight pieces against one peer.
+    pub max_per_source: usize,
+    /// Attempts per piece across sources before it is reported missing.
+    pub max_retries: usize,
+}
+
+impl Default for FetchPolicy {
+    fn default() -> Self {
+        Self {
+            max_inflight: 8,
+            max_per_source: 2,
+            max_retries: 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SourceStats {
+    bytes: u64,
+    micros: u64,
+    inflight: usize,
+    failures: usize,
+}
+
+fn try_acquire(stats: &[Mutex<SourceStats>], index: usize, max: usize) -> bool {
+    let Ok(mut stats) = stats[index].lock() else {
+        return false;
+    };
+    if stats.inflight >= max {
+        return false;
+    }
+    stats.inflight += 1;
+    true
+}
+
+fn release(
+    stats: &[Mutex<SourceStats>],
+    index: usize,
+    bytes: usize,
+    elapsed: Duration,
+    valid: bool,
+) {
+    if let Ok(mut stats) = stats[index].lock() {
+        stats.inflight = stats.inflight.saturating_sub(1);
+        if valid {
+            stats.bytes = stats.bytes.saturating_add(bytes as u64);
+            stats.micros = stats
+                .micros
+                .saturating_add(elapsed.as_micros().try_into().unwrap_or(u64::MAX));
+        } else {
+            stats.failures = stats.failures.saturating_add(1);
+        }
+    }
+}
+
+fn throughput(stats: &SourceStats) -> u64 {
+    if stats.micros == 0 {
+        0
+    } else {
+        stats.bytes.saturating_mul(1_000_000) / stats.micros
+    }
+}
+
+/// Fetch verified pieces concurrently from multiple sources.
+///
+/// Pieces are ordered rarest-first using [`PieceSource::has`] hints. A source
+/// is selected by measured throughput (initial ties fall back to least in-flight
+/// and stable source order), and per-source in-flight work is capped by
+/// `FetchPolicy::max_per_source`. Every returned piece is length/BLAKE3 checked;
+/// a corrupt or vanished source is skipped, not trusted. Verified pieces are
+/// written into `verified` as they complete, and the whole blob is checked again
+/// before it is returned.
+pub fn fetch_multi(
+    manifest: &Manifest,
+    sources: &[Arc<dyn PieceSource>],
+    have: &mut Have,
+    verified: &mut VerifiedRanges,
+    policy: FetchPolicy,
+) -> Result<Vec<u8>, PieceError> {
+    if have.len() != manifest.pieces.len() {
+        *have = empty_have(manifest);
+    }
+    if verified.content_id != manifest.content_id
+        || verified.bits.len() != manifest.pieces.len().div_ceil(8)
+    {
+        *verified = VerifiedRanges::for_manifest(manifest);
+        for (index, piece) in have.iter().enumerate() {
+            if piece.is_some() {
+                verified.mark(index);
+            }
+        }
+    }
+    let sources = sources.to_vec();
+    if sources.is_empty() {
+        return Err(PieceError::NoSource {
+            piece: manifest.pieces[0].content_id.clone(),
+        });
+    }
+    let stats: Arc<Vec<Mutex<SourceStats>>> = Arc::new(
+        (0..sources.len())
+            .map(|_| Mutex::new(SourceStats::default()))
+            .collect(),
+    );
+    let availability: Vec<usize> = manifest
+        .pieces
+        .iter()
+        .map(|piece| sources.iter().filter(|source| source.has(piece)).count())
+        .collect();
+    let mut order: Vec<usize> = (0..manifest.pieces.len())
+        .filter(|index| have[*index].is_none())
+        .collect();
+    order.sort_by_key(|index| (availability[*index], *index));
+    if order.is_empty() {
+        let mut out = Vec::with_capacity(manifest.size as usize);
+        for piece in have.iter().flatten() {
+            out.extend_from_slice(piece);
+        }
+        manifest.verify(&out)?;
+        return Ok(out);
+    }
+    let queue = Arc::new(Mutex::new(VecDeque::from(order)));
+    let have_state = Arc::new(Mutex::new(have.clone()));
+    let verified_state = Arc::new(Mutex::new(verified.clone()));
+    let failures = Arc::new(Mutex::new(Vec::new()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let workers = policy.max_inflight.max(1).min(manifest.pieces.len());
+    let max_per_source = policy.max_per_source.max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let stats = Arc::clone(&stats);
+            let sources = sources.clone();
+            let have_state = Arc::clone(&have_state);
+            let verified_state = Arc::clone(&verified_state);
+            let failures = Arc::clone(&failures);
+            let cancel = Arc::clone(&cancel);
+            scope.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(index) = queue.lock().ok().and_then(|mut queue| queue.pop_front())
+                    else {
+                        break;
+                    };
+                    let piece = &manifest.pieces[index];
+                    let mut completed = false;
+                    for _attempt in 0..policy.max_retries.max(1) {
+                        // Pick the available source with the best measured
+                        // throughput; break ties by fewer in-flight pieces.
+                        let mut candidate: Option<(usize, usize, u64, usize)> = None;
+                        for (source_index, source) in sources.iter().enumerate() {
+                            if !source.has(piece) {
+                                continue;
+                            }
+                            let Ok(source_stats) = stats[source_index].lock() else {
+                                continue;
+                            };
+                            if source_stats.inflight >= max_per_source {
+                                continue;
+                            }
+                            let score = throughput(&source_stats);
+                            let key = (
+                                source_index,
+                                source_stats.failures,
+                                score,
+                                source_stats.inflight,
+                            );
+                            if candidate.is_none_or(
+                                |(best_index, best_failures, best_score, best_inflight)| {
+                                    key.1 < best_failures
+                                        || (key.1 == best_failures
+                                            && (score > best_score
+                                                || (score == best_score
+                                                    && (key.3 < best_inflight
+                                                        || (key.3 == best_inflight
+                                                            && key.0 < best_index)))))
+                                },
+                            ) {
+                                candidate = Some(key);
+                            }
+                        }
+                        let Some((source_index, _, _, _)) = candidate else {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        };
+                        if !try_acquire(&stats, source_index, max_per_source) {
+                            continue;
+                        }
+                        let started = Instant::now();
+                        let outcome = sources[source_index].piece(piece);
+                        let elapsed = started.elapsed();
+                        let valid = outcome.as_ref().is_ok_and(|bytes| {
+                            bytes.len() == piece.length as usize
+                                && ContentId::from_bytes(bytes) == piece.content_id
+                        });
+                        let bytes = outcome.as_ref().map_or(0, Vec::len);
+                        release(&stats, source_index, bytes, elapsed, valid);
+                        let Ok(bytes) = outcome else {
+                            continue;
+                        };
+                        if !valid {
+                            continue;
+                        }
+                        if let Ok(mut have) = have_state.lock() {
+                            have[index] = Some(bytes);
+                        }
+                        if let Ok(mut verified) = verified_state.lock() {
+                            verified.mark(index);
+                        }
+                        completed = true;
+                        break;
+                    }
+                    if !completed {
+                        if let Ok(mut failures) = failures.lock() {
+                            failures.push(index);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let final_have = have_state
+        .lock()
+        .map_err(|_| PieceError::NoSource {
+            piece: manifest.pieces[0].content_id.clone(),
+        })?
+        .clone();
+    *have = final_have.clone();
+    *verified = verified_state
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| verified.clone());
+    let failed = failures
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_default();
+    if let Some(index) = failed.first() {
+        return Err(PieceError::NoSource {
+            piece: manifest.pieces[*index].content_id.clone(),
+        });
+    }
+    let mut out = Vec::with_capacity(manifest.size as usize);
+    for piece in final_have.iter().flatten() {
+        out.extend_from_slice(piece);
+    }
+    manifest.verify(&out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -233,6 +561,14 @@ mod tests {
     }
 
     impl PieceSource for Holder {
+        fn name(&self) -> &str {
+            "holder"
+        }
+
+        fn has(&self, piece: &Piece) -> bool {
+            self.pieces.iter().any(|(id, _)| id == &piece.content_id)
+        }
+
         fn piece(&self, piece: &Piece) -> Result<Vec<u8>, String> {
             self.answered.fetch_add(1, Ordering::SeqCst);
             let found = self
@@ -347,5 +683,51 @@ mod tests {
         have[1] = Some(data[..PIECE_SIZE as usize].to_vec());
         let error = fetch(&manifest, &[], &mut have).unwrap_err();
         assert!(matches!(error, PieceError::WholeBlobMismatch { .. }));
+    }
+    #[test]
+    fn multi_source_uses_disjoint_peers_and_persists_verified_ranges() {
+        let data = blob(6);
+        let manifest = Manifest::of(&data);
+        let first = Holder::with(&manifest.pieces[..3], &data, false);
+        let second = Holder::with(&manifest.pieces[3..], &data, false);
+        let mut have = empty_have(&manifest);
+        // Pretend one piece was fetched by an earlier process.
+        have[0] = Some(data[..PIECE_SIZE as usize].to_vec());
+        let mut verified = VerifiedRanges::from_have(&manifest, &have);
+        let assembled = fetch_multi(
+            &manifest,
+            &[Arc::new(first), Arc::new(second)],
+            &mut have,
+            &mut verified,
+            FetchPolicy {
+                max_inflight: 4,
+                max_per_source: 2,
+                max_retries: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(assembled, data);
+        assert_eq!(verified.marked(), manifest.pieces.len());
+        assert!(have.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn multi_source_refuses_a_lying_peer_and_keeps_the_bitmap_honest() {
+        let data = blob(3);
+        let manifest = Manifest::of(&data);
+        let liar = Holder::with(&manifest.pieces, &data, true);
+        let honest = Holder::with(&manifest.pieces, &data, false);
+        let mut have = empty_have(&manifest);
+        let mut verified = VerifiedRanges::for_manifest(&manifest);
+        let assembled = fetch_multi(
+            &manifest,
+            &[Arc::new(liar), Arc::new(honest)],
+            &mut have,
+            &mut verified,
+            FetchPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(assembled, data);
+        assert_eq!(verified.marked(), manifest.pieces.len());
     }
 }

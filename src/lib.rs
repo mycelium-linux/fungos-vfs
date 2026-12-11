@@ -58,7 +58,10 @@ pub use hydrate::Hydrator;
 pub use mycelium_authz::MyceliumGrantAuthorizer;
 pub use path::normalize_path;
 pub use pi::{ImportReport, import as import_pi, import_incremental as import_pi_incremental};
-pub use piece::{Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, empty_have, fetch};
+pub use piece::{
+    FetchPolicy, Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, VerifiedRanges,
+    empty_have, fetch, fetch_multi,
+};
 pub use policy::{PathClass, PathPolicy};
 pub use project::{ProjectReport, WorktreeRef, attach as attach_project, list as list_projects};
 pub use projector::{Projection, ProjectionReport, Synced, Transcript, to_markdown, to_operator};
