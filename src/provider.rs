@@ -49,6 +49,10 @@ pub const MAX_PROVIDER_FRAME: usize = 64 * 1024 * 1024 + 4096;
 /// for that file, deliberately separate from the 64 MiB single-frame bound.
 pub const MAX_PROVIDER_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// A stalled peer must not pin the single provider loop forever. The timeout
+/// is per read/write, not a total transfer deadline.
+const PROVIDER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Size of one upload chunk on both sides. It is the same 64 KiB range used by
 /// provider reads, so the frame limit and the resource limit stay one policy.
 const CHUNK_BYTES: u32 = 64 * 1024;
@@ -222,7 +226,12 @@ impl ProviderServer {
     pub fn serve(&self, replica: &dyn Replica) -> Result<(), VfsError> {
         for stream in self.listener.incoming() {
             let stream = stream?;
-            serve_connection(stream, replica, &self.upload_dir)?;
+            // One broken client is that client's problem. The provider must
+            // stay accepting so an interrupted chunked upload can reconnect
+            // and resume from its staged offset.
+            if let Err(error) = serve_connection(stream, replica, &self.upload_dir) {
+                eprintln!("provider connection ended: {error}");
+            }
         }
         Ok(())
     }
@@ -234,7 +243,10 @@ impl ProviderServer {
     pub fn serve_n(&self, replica: &dyn Replica, count: usize) -> Result<usize, VfsError> {
         let mut served = 0;
         for stream in self.listener.incoming().take(count) {
-            serve_connection(stream?, replica, &self.upload_dir)?;
+            let stream = stream?;
+            if let Err(error) = serve_connection(stream, replica, &self.upload_dir) {
+                eprintln!("provider connection ended: {error}");
+            }
             served += 1;
         }
         Ok(served)
@@ -354,6 +366,8 @@ fn serve_connection(
     upload_dir: &Path,
 ) -> Result<(), VfsError> {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(PROVIDER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROVIDER_IO_TIMEOUT));
     let peer = stream.peer_addr().ok();
     let mut pending: Option<PendingUpload> = None;
     loop {
@@ -1187,5 +1201,24 @@ mod tests {
             shelf.fetch(&id, 0).is_err(),
             "nothing may be published under the expected id"
         );
+    }
+    #[test]
+    fn a_broken_connection_does_not_stop_the_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let shelf = mirror(temp.path());
+        let bytes = b"after the broken connection";
+        let id = ContentId::from_bytes(bytes);
+        let server = ProviderServer::bind("127.0.0.1:0").unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        thread::scope(|scope| {
+            scope.spawn(|| server.serve_n(&shelf, 3).unwrap());
+            // Header promises payload that never arrives, then disconnects.
+            let mut broken = TcpStream::connect(&endpoint).unwrap();
+            broken.write_all(&64u32.to_le_bytes()).unwrap();
+            drop(broken);
+            let client = ProviderReplica::connect(&endpoint).unwrap();
+            assert_eq!(client.put(&id, bytes).unwrap(), Stored::Added);
+        });
+        assert_eq!(shelf.fetch(&id, 0).unwrap(), bytes);
     }
 }
