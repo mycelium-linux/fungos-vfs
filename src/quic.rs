@@ -63,11 +63,12 @@ const MAX_ATTEMPTS: u32 = 3;
 /// trust. It exists because the TLS API requires one.
 const SERVER_NAME: &str = "fungos-vfs.local";
 
-/// How long one session may take before it is abandoned.
+/// How long a handshake or a wait for the next stream may take.
 ///
-/// A peer that vanishes mid-handshake or mid-transfer must not pin a CLI or a
-/// server forever; a store sync that has not finished in this long has a problem
-/// a longer wait will not fix.
+/// This is not a whole-transfer deadline: a large object may legitimately take
+/// minutes. Per-frame idle deadlines live in [`crate::stream`], so a peer that
+/// stops producing frames is still noticed without killing a transfer that is
+/// making progress.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The fingerprint of one certificate: BLAKE3 of its DER, hex encoded.
@@ -273,35 +274,40 @@ impl SyncServer {
     /// there whether a failed session is worth reporting, and to whom.
     pub fn accept_one(&self, vfs: &mut Vfs) -> Result<usize, VfsError> {
         let endpoint = &self.endpoint;
-        self.runtime.block_on(async {
-            match tokio::time::timeout(SESSION_TIMEOUT, serve_session(endpoint, vfs)).await {
-                Ok(result) => result,
-                Err(_) => Err(transport(
-                    "serve session",
-                    format!("no progress for {}s", SESSION_TIMEOUT.as_secs()),
-                )),
-            }
-        })
+        self.runtime.block_on(serve_session(endpoint, vfs))
     }
 }
 
 /// Answer every stream one peer opens, until that peer goes away.
+///
+/// The deadline is around accepting a connection and around waiting for the
+/// next stream, not around the whole session. A transfer that keeps producing
+/// frames may run for minutes; the frame reader applies the idle deadline.
 async fn serve_session(endpoint: &quinn::Endpoint, vfs: &mut Vfs) -> Result<usize, VfsError> {
-    let Some(incoming) = endpoint.accept().await else {
+    let Some(incoming) = tokio::time::timeout(SESSION_TIMEOUT, endpoint.accept())
+        .await
+        .map_err(|_| transport("accept", "no peer within 30s"))?
+    else {
         return Err(transport("accept", "endpoint closed"));
     };
-    let connection = incoming
+    let connection = tokio::time::timeout(SESSION_TIMEOUT, incoming)
         .await
+        .map_err(|_| transport("handshake", "no progress for 30s"))?
         .map_err(|error| transport("handshake", error))?;
     let mut answered = 0;
     loop {
-        let (mut send, mut recv) = match connection.accept_bi().await {
-            Ok(stream) => stream,
-            // A peer that closes the connection has finished, which is how a
-            // client ends a session it got an answer out of.
-            Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
-            Err(error) => return Err(transport("accept stream", error)),
+        let stream = match tokio::time::timeout(SESSION_TIMEOUT, connection.accept_bi()).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(quinn::ConnectionError::ApplicationClosed(_))) => break,
+            Ok(Err(error)) => return Err(transport("accept stream", error)),
+            Err(_) => {
+                return Err(transport(
+                    "accept stream",
+                    format!("no progress for {}s", SESSION_TIMEOUT.as_secs()),
+                ));
+            }
         };
+        let (mut send, mut recv) = stream;
         // One stream is one exchange, and the exchange decides its own frames:
         // a delta is one frame, a snapshot is a header, an entry per path and an
         // end marker. A stream that dies mid-snapshot leaves the receiver's
@@ -500,13 +506,9 @@ fn pull(
                 endpoint.wait_idle().await;
                 Ok::<_, VfsError>(outcomes)
             };
-            match tokio::time::timeout(SESSION_TIMEOUT, session).await {
-                Ok(result) => result,
-                Err(_) => Err(transport(
-                    "sync",
-                    format!("no answer within {}s", SESSION_TIMEOUT.as_secs()),
-                )),
-            }
+            // The frame reader/writer owns the idle deadline. A whole-session
+            // timeout here would kill a large transfer that is making progress.
+            session.await
         });
         match result {
             Ok(outcomes) => return Ok((outcomes, client.report())),

@@ -71,6 +71,8 @@ fn data_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, VfsE
     Err(VfsError::NoDataDirectory)
 }
 
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
+
 /// A sibling of `path` to write first and rename into place.
 ///
 /// The name has to be unique per write, not just per process: the store is
@@ -78,8 +80,7 @@ fn data_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, VfsE
 /// moment, and a name they both pick makes one of the two renames fail on a file
 /// the other has already moved.
 fn temporary_path(path: &Path) -> PathBuf {
-    static NONCE: AtomicU64 = AtomicU64::new(0);
-    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
     path.with_extension(format!("tmp-{}-{nonce}", std::process::id()))
 }
 
@@ -157,6 +158,55 @@ impl ContentStore {
         fs::write(&temporary, bytes)?;
         fs::rename(temporary, &path)?;
         Ok(id)
+    }
+
+    /// A private temporary path on the same filesystem as the objects.
+    ///
+    /// Streamed transfers write here while they hash and verify, then hand the
+    /// path to [`Self::put_verified_file`]. Keeping it under the CAS data
+    /// directory means the final publish is a rename, not a second copy.
+    pub fn staging_path(&self) -> Result<PathBuf, VfsError> {
+        let dir = self.data.join("incoming");
+        fs::create_dir_all(&dir)?;
+        Ok(dir.join(format!(
+            "stream-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    /// Hash a staged file and publish it under its content id.
+    ///
+    /// The bytes are read once, in a bounded buffer, so a 119 MB object does
+    /// not become a 119 MB allocation. The digest is checked before the rename:
+    /// a temporary file is never installed under a name it does not hash to.
+    pub fn put_verified_file(&self, path: &Path, id: &ContentId) -> Result<(), VfsError> {
+        let mut file = fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let actual = ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))?;
+        if actual != *id {
+            let _ = fs::remove_file(path);
+            return Err(VfsError::InvalidContentId(id.to_string()));
+        }
+        let target = self.path_for(id);
+        if target.is_file() {
+            let _ = fs::remove_file(path);
+            return Ok(());
+        }
+        let Some(parent) = target.parent() else {
+            return Err(VfsError::InvalidPath(target.display().to_string()));
+        };
+        fs::create_dir_all(parent)?;
+        fs::rename(path, &target)?;
+        Ok(())
     }
 
     /// Identity of the object file, if a local copy exists.
