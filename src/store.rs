@@ -198,8 +198,13 @@ impl ContentStore {
         }
         let target = self.path_for(id);
         if target.is_file() {
-            let _ = fs::remove_file(path);
-            return Ok(());
+            if self.verify(id)? {
+                let _ = fs::remove_file(path);
+                return Ok(());
+            }
+            // An existing object that no longer hashes to its name must not
+            // make a freshly verified staged copy disappear.
+            let _ = fs::remove_file(&target);
         }
         let Some(parent) = target.parent() else {
             return Err(VfsError::InvalidPath(target.display().to_string()));
@@ -207,6 +212,43 @@ impl ContentStore {
         fs::create_dir_all(parent)?;
         fs::rename(path, &target)?;
         Ok(())
+    }
+
+    /// A stable staging path for one content id.
+    ///
+    /// A cold hydration can be interrupted and retried by the same or another
+    /// process. The path is derived from the CID, so the next attempt can resume
+    /// the verified prefix instead of allocating a second partial object.
+    pub fn staging_path_for(&self, id: &ContentId) -> Result<PathBuf, VfsError> {
+        let dir = self.data.join("incoming");
+        fs::create_dir_all(&dir)?;
+        Ok(dir.join(format!("{}.part", id.hex())))
+    }
+
+    /// Verify a local object without materialising it in memory.
+    ///
+    /// Returns `false` for a missing object or one whose bytes do not hash to
+    /// `id`; neither is a successful local hit.
+    pub fn verify(&self, id: &ContentId) -> Result<bool, VfsError> {
+        let path = self.path_for(id);
+        let path = if path.is_file() {
+            path
+        } else if let Some(path) = self.legacy_path_for(id) {
+            path
+        } else {
+            return Ok(false);
+        };
+        let mut file = fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))? == *id)
     }
 
     /// Identity of the object file, if a local copy exists.

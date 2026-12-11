@@ -1641,6 +1641,48 @@ impl Vfs {
         Ok(version as u64)
     }
 
+    /// A CID-specific staging path under the shared CAS incoming directory.
+    pub fn staging_path_for(&self, content_id: &ContentId) -> Result<PathBuf, VfsError> {
+        self.blobs.staging_path_for(content_id)
+    }
+
+    /// The shared directory for cross-process hydration locks and slots.
+    #[must_use]
+    pub fn hydration_lock_dir(&self) -> PathBuf {
+        self.blobs.data_dir().join("locks")
+    }
+
+    /// Verify local content without reading the whole object into memory.
+    pub fn verify_content(&self, content_id: &ContentId) -> Result<bool, VfsError> {
+        self.blobs.verify(content_id)
+    }
+
+    /// Publish a fully staged object after streaming verification.
+    ///
+    /// The staged file is hashed by `put_verified_file` before the atomic rename;
+    /// the namespace is only marked present after that succeeds. Callers are
+    /// expected to have admitted the transfer through `ensure_storage_headroom`.
+    pub fn hydrate_staged(
+        &mut self,
+        path: &str,
+        staged: &Path,
+        content_id: &ContentId,
+    ) -> Result<FileEntry, VfsError> {
+        let path = normalize_path(path)?;
+        let entry = self
+            .file(&path)?
+            .ok_or_else(|| VfsError::NotFound(path.clone()))?;
+        if entry.content_id != *content_id {
+            return Err(VfsError::InvalidContentId(content_id.to_string()));
+        }
+        self.blobs.put_verified_file(staged, content_id)?;
+        self.db.execute(
+            "UPDATE files SET hydration='present',updated_at_ms=?2 WHERE path=?1",
+            params![path, now_ms()],
+        )?;
+        self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))
+    }
+
     /// Pull-through cache fill. The bytes must match the registered content id.
     pub fn hydrate(&mut self, path: &str, bytes: &[u8]) -> Result<FileEntry, VfsError> {
         let path = normalize_path(path)?;
@@ -4248,6 +4290,51 @@ mod tests {
         assert!(left.contains(&fourth), "the new object was admitted");
         assert!(!left.contains(&first) && !left.contains(&second));
         assert_eq!(vfs.held_bytes().unwrap(), 2000);
+    }
+
+    #[test]
+    fn staged_hydration_publishes_only_verified_bytes_and_preserves_metadata() {
+        let (temp, mut vfs) = workspace();
+        let bytes = vec![6u8; 8192];
+        let id = ContentId::from_bytes(&bytes);
+        vfs.register_placeholder(
+            "notes/staged.bin",
+            id.clone(),
+            bytes.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        let staged = vfs.staging_path_for(&id).unwrap();
+        std::fs::write(&staged, &bytes).unwrap();
+        let entry = vfs
+            .hydrate_staged("notes/staged.bin", &staged, &id)
+            .unwrap();
+        assert_eq!(entry.hydration, Hydration::Present);
+        assert_eq!(vfs.get("notes/staged.bin").unwrap(), bytes);
+        assert!(vfs.verify_content(&id).unwrap());
+        assert!(!staged.exists(), "verified staging is renamed into CAS");
+
+        let wrong = vec![7u8; 8192];
+        let wrong_id = ContentId::from_bytes(&wrong);
+        vfs.register_placeholder(
+            "notes/bad.bin",
+            wrong_id.clone(),
+            wrong.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        let staged = vfs.staging_path_for(&wrong_id).unwrap();
+        std::fs::write(&staged, vec![8u8; wrong.len()]).unwrap();
+        assert!(
+            vfs.hydrate_staged("notes/bad.bin", &staged, &wrong_id)
+                .is_err()
+        );
+        assert_eq!(
+            vfs.file("notes/bad.bin").unwrap().unwrap().hydration,
+            Hydration::Placeholder
+        );
+        assert!(!vfs.verify_content(&wrong_id).unwrap());
+        let _ = temp;
     }
 
     #[test]

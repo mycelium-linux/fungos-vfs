@@ -1,3 +1,5 @@
+use std::{fs, path::Path};
+
 use crate::{ContentId, FileEntry, Hydration, Vfs, VfsError};
 
 /// Pull-through source for a placeholder.
@@ -6,6 +8,25 @@ use crate::{ContentId, FileEntry, Hydration, Vfs, VfsError};
 /// this. The VFS verifies the returned bytes against the registered content id.
 pub trait Hydrator {
     fn fetch(&self, path: &str, content_id: &ContentId, size: u64) -> Result<Vec<u8>, VfsError>;
+
+    /// Fetch into a staging path when the caller needs bounded memory.
+    ///
+    /// The default is intentionally simple for test/custom hydrators. The native
+    /// Unibus hydrator overrides it with range fetching and resume.
+    fn fetch_to_path(
+        &self,
+        path: &str,
+        content_id: &ContentId,
+        size: u64,
+        destination: &Path,
+    ) -> Result<(), VfsError> {
+        let bytes = self.fetch(path, content_id, size)?;
+        if ContentId::from_bytes(&bytes) != *content_id {
+            return Err(VfsError::InvalidContentId(content_id.to_string()));
+        }
+        fs::write(destination, &bytes)?;
+        Ok(())
+    }
 }
 
 impl Vfs {

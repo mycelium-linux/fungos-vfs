@@ -982,6 +982,7 @@ name = "fungos-vfs-unibus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "fungos-vfs",
  "futures",
