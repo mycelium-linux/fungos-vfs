@@ -278,6 +278,9 @@ pub struct FetchPolicy {
     pub max_per_source: usize,
     /// Attempts per piece across sources before it is reported missing.
     pub max_retries: usize,
+    /// Base delay between failed attempts. A peer that is restarting needs a
+    /// little time to come back; retrying with no gap burns the budget first.
+    pub retry_delay: Duration,
 }
 
 impl Default for FetchPolicy {
@@ -286,6 +289,7 @@ impl Default for FetchPolicy {
             max_inflight: 8,
             max_per_source: 2,
             max_retries: 3,
+            retry_delay: Duration::from_millis(25),
         }
     }
 }
@@ -421,9 +425,30 @@ pub fn fetch_multi(
                     };
                     let piece = &manifest.pieces[index];
                     let mut completed = false;
-                    for _attempt in 0..policy.max_retries.max(1) {
+                    let mut attempts = 0usize;
+                    while attempts < policy.max_retries.max(1) {
+                        if !sources.iter().any(|source| source.has(piece)) {
+                            break;
+                        }
                         // Pick the available source with the best measured
                         // throughput; break ties by fewer in-flight pieces.
+                        // Waiting for a slot is backpressure, not a failed
+                        // attempt: consuming the retry budget here would report
+                        // NoSource while a healthy provider is merely full.
+                        // A source that has already lied or failed must not
+                        // win merely because the healthy sources are busy. Pick
+                        // the least-failed cohort first, and wait for a slot in
+                        // that cohort rather than consuming a retry against a
+                        // source we already know to be bad.
+                        let mut least_failures = usize::MAX;
+                        for (source_index, source) in sources.iter().enumerate() {
+                            if !source.has(piece) {
+                                continue;
+                            }
+                            if let Ok(source_stats) = stats[source_index].lock() {
+                                least_failures = least_failures.min(source_stats.failures);
+                            }
+                        }
                         let mut candidate: Option<(usize, usize, u64, usize)> = None;
                         for (source_index, source) in sources.iter().enumerate() {
                             if !source.has(piece) {
@@ -432,7 +457,9 @@ pub fn fetch_multi(
                             let Ok(source_stats) = stats[source_index].lock() else {
                                 continue;
                             };
-                            if source_stats.inflight >= max_per_source {
+                            if source_stats.failures != least_failures
+                                || source_stats.inflight >= max_per_source
+                            {
                                 continue;
                             }
                             let score = throughput(&source_stats);
@@ -442,17 +469,12 @@ pub fn fetch_multi(
                                 score,
                                 source_stats.inflight,
                             );
-                            if candidate.is_none_or(
-                                |(best_index, best_failures, best_score, best_inflight)| {
-                                    key.1 < best_failures
-                                        || (key.1 == best_failures
-                                            && (score > best_score
-                                                || (score == best_score
-                                                    && (key.3 < best_inflight
-                                                        || (key.3 == best_inflight
-                                                            && key.0 < best_index)))))
-                                },
-                            ) {
+                            if candidate.is_none_or(|(best_index, _, best_score, best_inflight)| {
+                                score > best_score
+                                    || (score == best_score
+                                        && (key.3 < best_inflight
+                                            || (key.3 == best_inflight && key.0 < best_index)))
+                            }) {
                                 candidate = Some(key);
                             }
                         }
@@ -461,8 +483,10 @@ pub fn fetch_multi(
                             continue;
                         };
                         if !try_acquire(&stats, source_index, max_per_source) {
+                            std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
+                        attempts += 1;
                         let started = Instant::now();
                         let outcome = sources[source_index].piece(piece);
                         let elapsed = started.elapsed();
@@ -473,6 +497,12 @@ pub fn fetch_multi(
                         let bytes = outcome.as_ref().map_or(0, Vec::len);
                         release(&stats, source_index, bytes, elapsed, valid);
                         let Ok(bytes) = outcome else {
+                            std::thread::sleep(
+                                policy
+                                    .retry_delay
+                                    .saturating_mul(u32::try_from(attempts).unwrap_or(u32::MAX))
+                                    .min(Duration::from_secs(1)),
+                            );
                             continue;
                         };
                         if !valid {
@@ -703,6 +733,7 @@ mod tests {
                 max_inflight: 4,
                 max_per_source: 2,
                 max_retries: 2,
+                retry_delay: Duration::ZERO,
             },
         )
         .unwrap();
@@ -711,6 +742,75 @@ mod tests {
         assert!(have.iter().all(Option::is_some));
     }
 
+    #[test]
+    fn waiting_for_a_per_source_slot_does_not_consume_the_retry_budget() {
+        let data = blob(8);
+        let manifest = Manifest::of(&data);
+        let holder = Arc::new(Holder::with(&manifest.pieces, &data, false));
+        let mut have = empty_have(&manifest);
+        let mut verified = VerifiedRanges::for_manifest(&manifest);
+        let assembled = fetch_multi(
+            &manifest,
+            &[holder],
+            &mut have,
+            &mut verified,
+            FetchPolicy {
+                max_inflight: 8,
+                max_per_source: 1,
+                max_retries: 1,
+                retry_delay: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        assert_eq!(assembled, data);
+        assert_eq!(verified.marked(), manifest.pieces.len());
+    }
+
+    #[test]
+    fn a_transient_source_failure_is_retried_before_it_is_called_missing() {
+        struct Flaky {
+            holder: Holder,
+            failures: AtomicUsize,
+            fail_first: usize,
+        }
+        impl PieceSource for Flaky {
+            fn name(&self) -> &str {
+                "flaky"
+            }
+            fn has(&self, piece: &Piece) -> bool {
+                self.holder.has(piece)
+            }
+            fn piece(&self, piece: &Piece) -> Result<Vec<u8>, String> {
+                if self.failures.fetch_add(1, Ordering::SeqCst) < self.fail_first {
+                    return Err("temporarily unavailable".to_owned());
+                }
+                self.holder.piece(piece)
+            }
+        }
+        let data = blob(4);
+        let manifest = Manifest::of(&data);
+        let flaky = Arc::new(Flaky {
+            holder: Holder::with(&manifest.pieces, &data, false),
+            failures: AtomicUsize::new(0),
+            fail_first: 2,
+        });
+        let mut have = empty_have(&manifest);
+        let mut verified = VerifiedRanges::for_manifest(&manifest);
+        fetch_multi(
+            &manifest,
+            &[flaky],
+            &mut have,
+            &mut verified,
+            FetchPolicy {
+                max_inflight: 2,
+                max_per_source: 1,
+                max_retries: 4,
+                retry_delay: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.marked(), manifest.pieces.len());
+    }
     #[test]
     fn multi_source_refuses_a_lying_peer_and_keeps_the_bitmap_honest() {
         let data = blob(3);

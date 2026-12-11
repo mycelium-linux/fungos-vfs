@@ -28,7 +28,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ContentId, MAX_CONTENT_BYTES, MAX_RANGE_BYTES, Replica, Stored, VfsError};
+use crate::{
+    ContentId, FetchedRange, MAX_CONTENT_BYTES, MAX_RANGE_BYTES, Replica, Stored, VfsError,
+};
 
 /// The framed provider protocol's version, on the wire so two revisions refuse
 /// each other where the error can name both.
@@ -958,6 +960,49 @@ impl Replica for ProviderReplica {
             )));
         }
         Ok(bytes)
+    }
+
+    /// One authenticated range request over the provider wire. Piece
+    /// verification stays with the caller/manifest.
+    fn fetch_range(
+        &self,
+        id: &ContentId,
+        offset: u64,
+        length: u32,
+    ) -> Result<FetchedRange, VfsError> {
+        validate_provider_fetch(offset, length)?;
+        let mut stream = dial(&self.endpoint, self.timeout)?;
+        let request = ProviderRequest {
+            version: PROVIDER_VERSION,
+            op: "fetch".to_owned(),
+            content_id: Some(id.clone()),
+            offset,
+            length,
+            total: 0,
+        };
+        let body =
+            serde_json::to_vec(&request).map_err(|error| transport("encode fetch-range", error))?;
+        write_frame(&mut stream, &body)?;
+        let (status, reply, payload) = read_reply(&mut stream)?;
+        let _ = stream.shutdown(Shutdown::Both);
+        match status {
+            OK => Ok(FetchedRange {
+                bytes: payload,
+                eof: reply.eof,
+            }),
+            NOT_FOUND => Err(VfsError::NotHydrated(format!(
+                "{}: {}",
+                self.name,
+                reply.detail.unwrap_or_default()
+            ))),
+            _ => Err(VfsError::Transport(format!(
+                "{}: {}",
+                self.name,
+                reply
+                    .detail
+                    .unwrap_or_else(|| "provider refused the range".into())
+            ))),
+        }
     }
 
     fn put(&self, id: &ContentId, bytes: &[u8]) -> Result<Stored, VfsError> {
