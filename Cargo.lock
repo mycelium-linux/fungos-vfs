@@ -971,10 +971,14 @@ dependencies = [
 name = "fungos-vfs-r2"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "fungos-vfs",
  "reqwest",
  "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

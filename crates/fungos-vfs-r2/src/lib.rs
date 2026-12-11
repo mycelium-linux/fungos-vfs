@@ -15,13 +15,19 @@
 //!   `R2_SECRET_ACCESS_KEY` and `R2_ENDPOINT` come from the environment, and a
 //!   missing one is a configuration error rather than a request that fails later.
 
-use std::time::Duration;
+use std::{
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    time::Duration,
+};
 
 use fungos_vfs::{ContentId, FetchedRange, Replica, Stored, VfsError};
 use ring::{
     digest,
     hmac::{self, Key},
 };
+use serde::{Deserialize, Serialize};
 
 pub const ACCESS_KEY_ENV: &str = "R2_ACCESS_KEY_ID";
 pub const SECRET_KEY_ENV: &str = "R2_SECRET_ACCESS_KEY";
@@ -41,7 +47,7 @@ pub struct CanonicalRequest<'a> {
     /// The path, before encoding.
     pub path: &'a str,
     /// Query parameters, in any order; they are sorted and encoded here.
-    pub query: Vec<(&'a str, &'a str)>,
+    pub query: Vec<(&'a str, String)>,
     /// Headers the signature covers. `host` must be among them.
     pub headers: Vec<(&'a str, String)>,
     /// The hex SHA-256 of the body, or the hash of nothing for a bodyless request.
@@ -93,6 +99,19 @@ fn encode(value: &str) -> String {
     out
 }
 
+fn encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 fn hmac_hex(key: &[u8], data: &[u8]) -> String {
     let key = Key::new(hmac::HMAC_SHA256, key);
     hex(hmac::sign(&key, data).as_ref())
@@ -131,7 +150,7 @@ impl Credentials {
         let mut query = request
             .query
             .iter()
-            .map(|(name, value)| (encode(name), encode(value)))
+            .map(|(name, value)| (encode_query(name), encode_query(value)))
             .collect::<Vec<_>>();
         query.sort();
         let canonical_query = query
@@ -176,6 +195,39 @@ impl Credentials {
             string_to_sign,
         })
     }
+}
+
+/// Bounded multipart part size used by the R2 provider.
+pub const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+
+/// One uploaded multipart part, persisted so an interrupted upload can resume.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultipartPart {
+    pub part_number: u32,
+    pub etag: String,
+    pub bytes: u64,
+}
+
+/// The durable local journal for one R2 multipart upload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultipartJournal {
+    pub content_id: ContentId,
+    pub source_size: u64,
+    pub upload_id: String,
+    pub parts: Vec<MultipartPart>,
+}
+
+/// Independent remote readback proof. This is not a durability quorum by
+/// itself; it records that the exact CID was fetched back from this destination.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct R2ReadbackReceipt {
+    pub content_id: ContentId,
+    pub readback_content_id: ContentId,
+    pub size: u64,
+    pub destination: String,
+    pub storage_domain: String,
+    pub etag: String,
+    pub verified_at_ms: i64,
 }
 
 /// A bucket as content storage.
@@ -295,11 +347,12 @@ impl R2Replica {
             .ok_or_else(|| VfsError::Config(format!("{} has no host", self.endpoint)))
     }
 
-    /// One signed request, carrying the body for a write.
-    fn send(
+    /// Signed request with query parameters, used by the S3 multipart API.
+    fn send_query(
         &self,
         method: &str,
         key: &str,
+        mut query: Vec<(&str, String)>,
         extra: Vec<(&str, String)>,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::blocking::Response, VfsError> {
@@ -312,22 +365,31 @@ impl R2Replica {
             ("x-amz-date", stamp.clone()),
         ];
         headers.extend(extra.iter().map(|(name, value)| (*name, value.clone())));
-
         let signed = self.credentials.sign(
             &CanonicalRequest {
                 method,
                 path: &format!("/{}/{}", self.bucket, key),
-                query: Vec::new(),
+                query: query.clone(),
                 headers: headers.clone(),
                 payload_hash: &hash,
             },
             &stamp,
         )?;
-
+        query.sort_by(|left, right| left.0.cmp(right.0));
+        let query_string = query
+            .iter()
+            .map(|(name, value)| format!("{}={}", encode_query(name), encode_query(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let url = if query_string.is_empty() {
+            self.url(key)
+        } else {
+            format!("{}?{query_string}", self.url(key))
+        };
         let mut request = self.client.request(
             reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|error| VfsError::Config(format!("method {method}: {error}")))?,
-            self.url(key),
+            url,
         );
         for (name, value) in &headers {
             if *name == "host" {
@@ -344,6 +406,240 @@ impl R2Replica {
         request
             .send()
             .map_err(|error| VfsError::Transport(format!("{} {method} {key}: {error}", self.name)))
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        key: &str,
+        extra: Vec<(&str, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::blocking::Response, VfsError> {
+        self.send_query(method, key, Vec::new(), extra, body)
+    }
+
+    #[must_use]
+    pub fn storage_domain(&self) -> String {
+        format!("{}/{}", self.host().unwrap_or_default(), self.bucket)
+    }
+
+    fn readback(&self, id: &ContentId, size: u64) -> Result<R2ReadbackReceipt, VfsError> {
+        let mut offset = 0u64;
+        let mut hasher = blake3::Hasher::new();
+        let mut readback_bytes = 0u64;
+        while offset < size {
+            let length = (size - offset).min(64 * 1024) as u32;
+            let range = self.fetch_range(id, offset, length)?;
+            if range.bytes.is_empty() {
+                return Err(VfsError::Transport(format!(
+                    "{} readback stalled at {offset}",
+                    self.name
+                )));
+            }
+            hasher.update(&range.bytes);
+            readback_bytes += range.bytes.len() as u64;
+            offset += range.bytes.len() as u64;
+        }
+        if readback_bytes != size {
+            return Err(VfsError::InvalidContentId(format!(
+                "{} readback was {readback_bytes} bytes, expected {size}",
+                self.name
+            )));
+        }
+        let observed = ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))?;
+        if observed != *id {
+            return Err(VfsError::InvalidContentId(observed.to_string()));
+        }
+        Ok(R2ReadbackReceipt {
+            content_id: id.clone(),
+            readback_content_id: observed,
+            size,
+            destination: self.name.clone(),
+            storage_domain: self.storage_domain(),
+            etag: String::new(),
+            verified_at_ms: now_ms(),
+        })
+    }
+
+    fn journal_write(path: &Path, journal: &MultipartJournal) -> Result<(), VfsError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let bytes = serde_json::to_vec(journal)
+            .map_err(|error| VfsError::Config(format!("multipart journal encode: {error}")))?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    fn journal_load(
+        path: &Path,
+        id: &ContentId,
+        source_size: u64,
+    ) -> Result<Option<MultipartJournal>, VfsError> {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let journal: MultipartJournal = serde_json::from_slice(&bytes)
+                    .map_err(|error| VfsError::Config(format!("{}: {error}", path.display())))?;
+                if journal.content_id != *id || journal.source_size != source_size {
+                    return Err(VfsError::InvalidContentId(format!(
+                        "multipart journal {} does not describe this source",
+                        path.display()
+                    )));
+                }
+                Ok(Some(journal))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(VfsError::Io(error)),
+        }
+    }
+
+    /// Upload a file with bounded multipart parts and a resumable journal.
+    ///
+    /// The journal is local state, not a remote receipt. Completion is followed
+    /// by a ranged readback of the exact CID; only that receipt proves the bytes
+    /// came back from this destination.
+    pub fn put_multipart_from_path(
+        &self,
+        id: &ContentId,
+        source: &Path,
+        journal_path: &Path,
+    ) -> Result<(Stored, R2ReadbackReceipt), VfsError> {
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let source_size = fs::metadata(source)?.len();
+        if source_size == 0 {
+            return Err(VfsError::Config("empty multipart source".into()));
+        }
+        let key = Self::key_for(id);
+        if self
+            .send("HEAD", &key, Vec::new(), None)
+            .is_ok_and(|response| response.status().is_success())
+        {
+            return Ok((Stored::AlreadyPresent, self.readback(id, source_size)?));
+        }
+        let mut journal = Self::journal_load(journal_path, id, source_size)?.unwrap_or_else(|| {
+            MultipartJournal {
+                content_id: id.clone(),
+                source_size,
+                upload_id: String::new(),
+                parts: Vec::new(),
+            }
+        });
+        if journal.upload_id.is_empty() {
+            let response = self.send_query(
+                "POST",
+                &key,
+                vec![("uploads", String::new())],
+                Vec::new(),
+                None,
+            )?;
+            let response = response.error_for_status().map_err(|error| {
+                VfsError::Transport(format!("{} initiate multipart: {error}", self.name))
+            })?;
+            let body = response
+                .text()
+                .map_err(|error| VfsError::Transport(error.to_string()))?;
+            let Some(upload_id) = xml_tag(&body, "UploadId") else {
+                return Err(VfsError::Transport(format!(
+                    "{} multipart response had no UploadId",
+                    self.name
+                )));
+            };
+            journal.upload_id = upload_id;
+            Self::journal_write(journal_path, &journal)?;
+        }
+        let mut file = File::open(source)?;
+        let existing = journal.parts.len() as u64;
+        for part_index in existing..source_size.div_ceil(MULTIPART_PART_BYTES as u64) {
+            let offset = part_index * MULTIPART_PART_BYTES as u64;
+            let length = (source_size - offset).min(MULTIPART_PART_BYTES as u64) as usize;
+            let mut bytes = vec![0u8; length];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+            let part_number = u32::try_from(part_index + 1).unwrap_or(u32::MAX);
+            let response = self.send_query(
+                "PUT",
+                &key,
+                vec![
+                    ("partNumber", part_number.to_string()),
+                    ("uploadId", journal.upload_id.clone()),
+                ],
+                vec![("content-type", "application/octet-stream".to_owned())],
+                Some(bytes),
+            )?;
+            let response = response.error_for_status().map_err(|error| {
+                VfsError::Transport(format!("{} upload part {part_number}: {error}", self.name))
+            })?;
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            if etag.is_empty() {
+                return Err(VfsError::Transport(format!(
+                    "{} upload part {part_number} had no ETag",
+                    self.name
+                )));
+            }
+            journal.parts.push(MultipartPart {
+                part_number,
+                etag,
+                bytes: length as u64,
+            });
+            Self::journal_write(journal_path, &journal)?;
+        }
+        let parts = journal
+            .parts
+            .iter()
+            .map(|part| {
+                format!(
+                    "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                    part.part_number, part.etag
+                )
+            })
+            .collect::<String>();
+        let body = format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>");
+        let response = self.send_query(
+            "POST",
+            &key,
+            vec![("uploadId", journal.upload_id.clone())],
+            vec![("content-type", "application/xml".to_owned())],
+            Some(body.into_bytes()),
+        )?;
+        let response = response.error_for_status().map_err(|error| {
+            VfsError::Transport(format!("{} complete multipart: {error}", self.name))
+        })?;
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let mut receipt = self.readback(id, source_size)?;
+        receipt.etag = etag;
+        let _ = fs::remove_file(journal_path);
+        Ok((Stored::Added, receipt))
+    }
+
+    /// Upload and independently read back the exact CID, returning the receipt.
+    pub fn put_verified_from_path(
+        &self,
+        id: &ContentId,
+        source: &Path,
+        journal_path: &Path,
+    ) -> Result<R2ReadbackReceipt, VfsError> {
+        let size = fs::metadata(source)?.len();
+        if size <= MULTIPART_PART_BYTES as u64 {
+            let bytes = fs::read(source)?;
+            self.put(id, &bytes)?;
+            return self.readback(id, size);
+        }
+        self.put_multipart_from_path(id, source, journal_path)
+            .map(|(_, receipt)| receipt)
     }
 
     fn missing(&self, id: &ContentId) -> VfsError {
@@ -453,9 +749,35 @@ impl Replica for R2Replica {
         Ok(Stored::Added)
     }
 
+    fn put_from_path(&self, id: &ContentId, source: &Path) -> Result<Stored, VfsError> {
+        let size = fs::metadata(source)?.len();
+        if size <= MULTIPART_PART_BYTES as u64 {
+            let bytes = fs::read(source)?;
+            return self.put(id, &bytes);
+        }
+        let journal = std::env::temp_dir().join(format!("fungos-r2-{}.json", id.hex()));
+        self.put_multipart_from_path(id, source, &journal)
+            .map(|(stored, _)| stored)
+    }
+
     fn writable(&self) -> bool {
         self.writable
     }
+}
+
+fn xml_tag(body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = body.find(&open)? + open.len();
+    let end = body[start..].find(&close)? + start;
+    Some(body[start..end].to_string())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -588,5 +910,237 @@ mod tests {
         // kind of code goes wrong.
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn multipart_upload_resumes_and_reads_back_the_exact_cid() {
+        use std::{
+            collections::BTreeMap,
+            io::{Read, Write},
+            net::{TcpListener, TcpStream},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+            time::Duration,
+        };
+
+        struct S3 {
+            addr: String,
+            bucket: String,
+            objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            parts: Arc<Mutex<BTreeMap<(String, u32), Vec<u8>>>>,
+            fail_part_two: Arc<AtomicBool>,
+            stop: Arc<AtomicBool>,
+            thread: Option<thread::JoinHandle<()>>,
+        }
+        impl S3 {
+            fn start() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let bucket = "test-bucket".to_string();
+                let objects = Arc::new(Mutex::new(BTreeMap::new()));
+                let parts = Arc::new(Mutex::new(BTreeMap::new()));
+                let fail_part_two = Arc::new(AtomicBool::new(true));
+                let stop = Arc::new(AtomicBool::new(false));
+                let objects_for = Arc::clone(&objects);
+                let parts_for = Arc::clone(&parts);
+                let fail_for = Arc::clone(&fail_part_two);
+                let stop_for = Arc::clone(&stop);
+                let bucket_for = bucket.clone();
+                let thread = thread::spawn(move || {
+                    while !stop_for.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                handle(stream, &objects_for, &parts_for, &fail_for, &bucket_for)
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2))
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                Self {
+                    addr,
+                    bucket,
+                    objects,
+                    parts,
+                    fail_part_two,
+                    stop,
+                    thread: Some(thread),
+                }
+            }
+            fn endpoint(&self) -> String {
+                format!("http://{}", self.addr)
+            }
+            fn replica(&self) -> R2Replica {
+                R2Replica::new(
+                    "r2",
+                    self.endpoint(),
+                    self.bucket.clone(),
+                    Credentials {
+                        access_key: "test".into(),
+                        secret_key: "test".into(),
+                        region: "auto".into(),
+                    },
+                )
+            }
+            fn allow_part_two(&self) {
+                self.fail_part_two.store(false, Ordering::SeqCst);
+            }
+            fn object(&self, key: &str) -> Option<Vec<u8>> {
+                self.objects.lock().unwrap().get(key).cloned()
+            }
+        }
+        impl Drop for S3 {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+        fn response(stream: &mut TcpStream, status: u16, headers: &[(&str, &str)], body: &[u8]) {
+            let reason = if status == 206 {
+                "Partial Content"
+            } else if status == 200 {
+                "OK"
+            } else if status == 404 {
+                "Not Found"
+            } else {
+                "Error"
+            };
+            let mut head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        fn handle(
+            mut stream: TcpStream,
+            objects: &Mutex<BTreeMap<String, Vec<u8>>>,
+            parts: &Mutex<BTreeMap<(String, u32), Vec<u8>>>,
+            fail: &AtomicBool,
+            bucket: &str,
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let header_end = loop {
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break position;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    Err(_) => return,
+                }
+            };
+            let header = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+            let mut lines = header.lines();
+            let Some(request_line) = lines.next() else {
+                return;
+            };
+            let mut fields = request_line.split_whitespace();
+            let method = fields.next().unwrap_or("");
+            let target = fields.next().unwrap_or("");
+            let mut content_length = 0usize;
+            let mut range = None;
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                    if name.eq_ignore_ascii_case("range") {
+                        range = Some(value.trim().to_owned());
+                    }
+                }
+            }
+            let body_start = header_end + 4;
+            let mut body = buffer[body_start..].to_vec();
+            while body.len() < content_length {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => body.extend_from_slice(&chunk[..read]),
+                    Err(_) => break,
+                }
+            }
+            body.truncate(content_length);
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let key_prefix = format!("/{bucket}/");
+            if !path.starts_with(&key_prefix) {
+                response(&mut stream, 404, &[], b"");
+                return;
+            }
+            let key = path[key_prefix.len()..].to_owned();
+            let mut params = BTreeMap::new();
+            for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                params.insert(name.to_owned(), value.to_owned());
+            }
+            match method {
+                "POST" if params.contains_key("uploads") => response(&mut stream, 200, &[("ETag", "\"complete\"")], b"<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>"),
+                "PUT" if params.contains_key("uploadId") && params.contains_key("partNumber") => {
+                    let number = params["partNumber"].parse::<u32>().unwrap_or(0);
+                    if number == 2 && fail.load(Ordering::SeqCst) { response(&mut stream, 500, &[], b"part failure"); return; }
+                    parts.lock().unwrap().insert((params["uploadId"].clone(), number), body);
+                    response(&mut stream, 200, &[("ETag", "\"part\"")], b"");
+                }
+                "POST" if params.contains_key("uploadId") => {
+                    let upload = &params["uploadId"];
+                    let mut assembled = Vec::new();
+                    let lock = parts.lock().unwrap();
+                    let mut selected: Vec<_> = lock.iter().filter(|((id, _), _)| id == upload).map(|((_, n), b)| (*n, b.clone())).collect();
+                    selected.sort_by_key(|(n, _)| *n);
+                    for (_, bytes) in selected { assembled.extend_from_slice(&bytes); }
+                    objects.lock().unwrap().insert(key.clone(), assembled);
+                    response(&mut stream, 200, &[("ETag", "\"complete\"")], b"<CompleteMultipartUploadResult/>");
+                }
+                "HEAD" => if objects.lock().unwrap().contains_key(&key) { response(&mut stream, 200, &[], b"") } else { response(&mut stream, 404, &[], b"") },
+                "GET" => {
+                    let Some(bytes) = objects.lock().unwrap().get(&key).cloned() else { response(&mut stream, 404, &[], b""); return; };
+                    if let Some(range) = range {
+                        let range = range.trim_start_matches("bytes=");
+                        let (start, end) = range.split_once('-').unwrap_or((range, ""));
+                        let start = start.parse::<usize>().unwrap_or(0);
+                        let end = end.parse::<usize>().unwrap_or(bytes.len().saturating_sub(1)).min(bytes.len().saturating_sub(1));
+                        response(&mut stream, 206, &[("Content-Range", &format!("bytes {start}-{end}/{}", bytes.len()))], &bytes[start..=end]);
+                    } else { response(&mut stream, 200, &[], &bytes); }
+                }
+                _ => response(&mut stream, 404, &[], b""),
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("large.bin");
+        let bytes: Vec<u8> = (0..10 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        fs::write(&source, &bytes).unwrap();
+        let id = ContentId::from_bytes(&bytes);
+        let server = S3::start();
+        let replica = server.replica();
+        let journal = temp.path().join("upload.json");
+        let first = replica.put_multipart_from_path(&id, &source, &journal);
+        assert!(
+            first.is_err(),
+            "part 2 failure must leave a resumable journal"
+        );
+        assert!(journal.is_file());
+        server.allow_part_two();
+        let (stored, receipt) = replica
+            .put_multipart_from_path(&id, &source, &journal)
+            .unwrap();
+        assert_eq!(stored, Stored::Added);
+        assert_eq!(receipt.readback_content_id, id);
+        assert_eq!(receipt.size, bytes.len() as u64);
+        assert_eq!(server.object(&R2Replica::key_for(&id)).unwrap(), bytes);
+        assert!(!journal.exists());
     }
 }

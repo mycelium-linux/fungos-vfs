@@ -219,6 +219,30 @@ impl Replicas {
         )))
     }
 
+    /// Write an existing local object from its path, so a provider that
+    /// supports streaming/multipart upload never receives a whole-object Vec.
+    pub fn put_all_from_path(&self, id: &ContentId, source: &Path) -> Vec<Replicated> {
+        let mut outcomes = Vec::with_capacity(self.sources.len());
+        for source_replica in &self.sources {
+            let mut entry = Replicated {
+                source: source_replica.name().to_owned(),
+                outcome: "failed",
+                detail: None,
+            };
+            if !source_replica.writable() {
+                entry.outcome = "read-only";
+            } else {
+                match source_replica.put_from_path(id, source) {
+                    Ok(Stored::Added) => entry.outcome = "added",
+                    Ok(Stored::AlreadyPresent) => entry.outcome = "already",
+                    Err(error) => entry.detail = Some(format!("{error}")),
+                }
+            }
+            outcomes.push(entry);
+        }
+        outcomes
+    }
+
     /// Write to every writable replica and report each one.
     pub fn put_all(&self, id: &ContentId, bytes: &[u8]) -> Vec<Replicated> {
         let mut outcomes = Vec::with_capacity(self.sources.len());

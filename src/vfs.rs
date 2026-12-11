@@ -1641,6 +1641,12 @@ impl Vfs {
         Ok(version as u64)
     }
 
+    /// Existing local object path, if this root's store holds the bytes.
+    #[must_use]
+    pub fn content_path(&self, content_id: &ContentId) -> Option<PathBuf> {
+        self.blobs.object_path(content_id)
+    }
+
     /// A CID-specific staging path under the shared CAS incoming directory.
     pub fn staging_path_for(&self, content_id: &ContentId) -> Result<PathBuf, VfsError> {
         self.blobs.staging_path_for(content_id)

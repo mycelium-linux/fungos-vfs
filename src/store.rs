@@ -138,6 +138,17 @@ impl ContentStore {
         self.objects().join(&hex[..2]).join(hex)
     }
 
+    /// The existing object path, including a legacy root copy.
+    #[must_use]
+    pub fn object_path(&self, id: &ContentId) -> Option<PathBuf> {
+        let path = self.path_for(id);
+        if path.is_file() {
+            Some(path)
+        } else {
+            self.legacy_path_for(id).filter(|path| path.is_file())
+        }
+    }
+
     fn legacy_path_for(&self, id: &ContentId) -> Option<PathBuf> {
         let legacy = self.legacy.as_deref()?;
         let hex = id.hex();

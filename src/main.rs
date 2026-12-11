@@ -1165,19 +1165,23 @@ fn run() -> anyhow::Result<()> {
                         }));
                         continue;
                     }
-                    let bytes = match vfs.content(id) {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            missing_local += 1;
-                            outcomes.push(serde_json::json!({
-                                "content_id": id.to_string(),
-                                "outcome": "missing-local",
-                                "detail": error.to_string(),
-                            }));
-                            continue;
-                        }
+                    let local_path = vfs.content_path(id);
+                    let batch = match &local_path {
+                        Some(path) => replicas.put_all_from_path(id, path),
+                        None => match vfs.content(id) {
+                            Ok(bytes) => replicas.put_all(id, &bytes),
+                            Err(error) => {
+                                missing_local += 1;
+                                outcomes.push(serde_json::json!({
+                                    "content_id": id.to_string(),
+                                    "outcome": "missing-local",
+                                    "detail": error.to_string(),
+                                }));
+                                continue;
+                            }
+                        },
                     };
-                    for outcome in replicas.put_all(id, &bytes) {
+                    for outcome in batch {
                         match outcome.outcome {
                             "added" => added += 1,
                             "already" => already += 1,
