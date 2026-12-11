@@ -28,9 +28,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    ContentId, MAX_CONTENT_BYTES, MAX_RANGE_BYTES, Replica, Stored, VfsError, bus::ContentFetch,
-};
+use crate::{ContentId, MAX_CONTENT_BYTES, MAX_RANGE_BYTES, Replica, Stored, VfsError};
 
 /// The framed provider protocol's version, on the wire so two revisions refuse
 /// each other where the error can name both.
@@ -131,6 +129,23 @@ pub struct ProviderReply {
 
 fn transport(what: &str, error: impl std::fmt::Display) -> VfsError {
     VfsError::Transport(format!("{what}: {error}"))
+}
+
+/// Provider reads use the same 64 KiB range and a larger streamed-object
+/// ceiling. `ContentFetch` remains the Unibus 64 MiB contract; this wire has
+/// its own bounded resource policy so a large archive can be verified in ranges.
+fn validate_provider_fetch(offset: u64, length: u32) -> Result<(), VfsError> {
+    if length == 0 || length > MAX_RANGE_BYTES {
+        return Err(VfsError::InvalidPath(
+            "range length outside 1..=65536".into(),
+        ));
+    }
+    if offset.saturating_add(u64::from(length)) > MAX_PROVIDER_STREAM_BYTES {
+        return Err(VfsError::InvalidPath(format!(
+            "range exceeds {MAX_PROVIDER_STREAM_BYTES} byte provider stream limit"
+        )));
+    }
+    Ok(())
 }
 
 fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<(), VfsError> {
@@ -420,15 +435,7 @@ fn serve_connection(
                     write_reply(&mut stream, FAILED, &reply, &[])?;
                     continue;
                 };
-                let mut fetch = ContentFetch {
-                    request_id: String::new(),
-                    content_id: id.clone(),
-                    offset: request.offset,
-                    length: request.length,
-                    locator: None,
-                };
-                fetch.request_id = "provider".to_owned();
-                if let Err(error) = fetch.validate() {
+                if let Err(error) = validate_provider_fetch(request.offset, request.length) {
                     let reply = ProviderReply {
                         version: PROVIDER_VERSION,
                         name: replica.name().to_owned(),
@@ -903,9 +910,9 @@ impl Replica for ProviderReplica {
     }
 
     fn fetch(&self, id: &ContentId, size: u64) -> Result<Vec<u8>, VfsError> {
-        if size > MAX_CONTENT_BYTES {
+        if size > MAX_PROVIDER_STREAM_BYTES {
             return Err(VfsError::Transport(format!(
-                "{id} is {size} bytes; a provider fetch is bounded at {MAX_CONTENT_BYTES}"
+                "{id} is {size} bytes; a provider fetch is bounded at {MAX_PROVIDER_STREAM_BYTES}"
             )));
         }
         let mut stream = dial(&self.endpoint, self.timeout)?;
