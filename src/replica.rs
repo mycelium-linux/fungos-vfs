@@ -520,6 +520,45 @@ impl MountedDiskReplica {
         let hex = id.hex();
         self.root.join(&hex[..2]).join(hex)
     }
+
+    /// Observed identity, for capability advertisement and receipts.
+    #[must_use]
+    pub fn backing_identity(&self) -> String {
+        format!("{}:{}", self.device, self.inode)
+    }
+
+    /// Filesystem headroom at the mounted root, excluding reserved blocks.
+    pub fn available_bytes(&self) -> Result<u64, VfsError> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| VfsError::Config("mount path contains NUL".into()))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
+            return Err(VfsError::Io(std::io::Error::last_os_error()));
+        }
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+
+    /// Refuse a write before it starts when the volume has no headroom.
+    pub fn require_headroom(&self, bytes: u64) -> Result<(), VfsError> {
+        let available = self.available_bytes()?;
+        if available < bytes {
+            return Err(VfsError::StorageBackpressure {
+                used: 0,
+                requested: bytes,
+                limit: available,
+                low: 0,
+                reserved: 0,
+                detail: format!(
+                    "mounted replica {} has {} bytes free",
+                    self.root.display(),
+                    available
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -553,6 +592,7 @@ impl Replica for MountedDiskReplica {
             return Err(VfsError::ReadOnly);
         }
         self.check()?;
+        self.require_headroom(bytes.len() as u64)?;
         let path = self.path_for(id);
         if path.is_file() {
             return Ok(Stored::AlreadyPresent);
@@ -581,6 +621,7 @@ impl Replica for MountedDiskReplica {
             return Err(VfsError::ReadOnly);
         }
         self.check()?;
+        self.require_headroom(fs::metadata(source)?.len())?;
         let path = self.path_for(id);
         if path.is_file() {
             return Ok(Stored::AlreadyPresent);
@@ -640,9 +681,9 @@ impl Replica for MountedDiskReplica {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplicaSpec {
     pub name: String,
-    /// `disk` and `provider` today. `kubo` and `r2` are adapters that start a
-    /// provider, and a kind this build has no adapter for is refused rather than
-    /// ignored.
+    /// `disk`, `nas`, and `provider` today. `kubo` and `r2` are adapters that
+    /// start a provider, and a kind this build has no adapter for is refused
+    /// rather than ignored.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
@@ -651,6 +692,16 @@ pub struct ReplicaSpec {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    /// Stable node identity for a durable destination. Legacy configs without
+    /// it are refused rather than guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_identity: Option<String>,
 }
 
 /// The replicas a root knows about. Device-local: a RAID path is not a fact that
@@ -708,12 +759,49 @@ impl ReplicaConfig {
         self.replicas.len() != before
     }
 
+    #[must_use]
+    pub fn spec(&self, name: &str) -> Option<&ReplicaSpec> {
+        self.replicas.iter().find(|spec| spec.name == name)
+    }
+
+    fn durable_identity(spec: &ReplicaSpec) -> Result<(), VfsError> {
+        if spec.node_id.as_deref().unwrap_or("").trim().is_empty()
+            || spec.site.as_deref().unwrap_or("").trim().is_empty()
+            || spec
+                .failure_domain
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return Err(VfsError::Config(format!(
+                "replica {:?} has legacy/unknown durable identity; re-add it with --node-id, --site, and --failure-domain",
+                spec.name
+            )));
+        }
+        if spec.kind == "nas"
+            && spec
+                .backing_identity
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return Err(VfsError::Config(format!(
+                "mounted NAS replica {:?} needs --backing-identity",
+                spec.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the set, refusing a kind this build cannot reach.
     pub fn build(&self) -> Result<Replicas, VfsError> {
         let mut sources: Vec<Arc<dyn Replica>> = Vec::with_capacity(self.replicas.len());
         for spec in &self.replicas {
             let replica: Arc<dyn Replica> = match spec.kind.as_str() {
                 "disk" => {
+                    Self::durable_identity(spec)?;
                     let path = spec.path.clone().ok_or_else(|| {
                         VfsError::Config(format!(
                             "replica {:?} is a disk and needs a path",
@@ -728,6 +816,7 @@ impl ReplicaConfig {
                     }
                 }
                 "nas" | "mounted" => {
+                    Self::durable_identity(spec)?;
                     let path = spec.path.clone().ok_or_else(|| {
                         VfsError::Config(format!(
                             "replica {:?} is a mounted NAS and needs a path",
@@ -735,6 +824,16 @@ impl ReplicaConfig {
                         ))
                     })?;
                     let mounted = MountedDiskReplica::new(spec.name.clone(), path)?;
+                    if let Some(expected) = spec.backing_identity.as_deref()
+                        && expected != mounted.backing_identity()
+                    {
+                        return Err(VfsError::Config(format!(
+                            "replica {:?} backing identity mismatch: expected {}, observed {}",
+                            spec.name,
+                            expected,
+                            mounted.backing_identity()
+                        )));
+                    }
                     if spec.read_only {
                         Arc::new(mounted.read_only())
                     } else {
@@ -827,6 +926,10 @@ mod tests {
             path: Some(root.to_path_buf()),
             endpoint: None,
             read_only,
+            node_id: Some("test-node".into()),
+            site: Some("test-site".into()),
+            failure_domain: Some("test-domain".into()),
+            backing_identity: None,
         }
     }
 
@@ -972,6 +1075,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_disk_identity_is_refused_instead_of_guessed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ReplicaConfig {
+            replicas: vec![ReplicaSpec {
+                name: "legacy-shelf".into(),
+                kind: "disk".into(),
+                path: Some(dir.path().to_path_buf()),
+                endpoint: None,
+                read_only: false,
+                node_id: None,
+                site: None,
+                failure_domain: None,
+                backing_identity: None,
+            }],
+        };
+        let error = config
+            .build()
+            .expect_err("legacy identity must fail closed");
+        assert!(
+            format!("{error}").contains("legacy/unknown durable identity"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_kind_without_an_adapter_is_refused_by_name() {
         let config = ReplicaConfig {
             replicas: vec![ReplicaSpec {
@@ -980,6 +1108,10 @@ mod tests {
                 path: None,
                 endpoint: None,
                 read_only: false,
+                node_id: None,
+                site: None,
+                failure_domain: None,
+                backing_identity: None,
             }],
         };
         let error = config.build().expect_err("an unknown kind is refused");
