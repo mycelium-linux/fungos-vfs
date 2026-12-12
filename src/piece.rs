@@ -334,11 +334,11 @@ fn release(
 }
 
 fn throughput(stats: &SourceStats) -> u64 {
-    if stats.micros == 0 {
-        0
-    } else {
-        stats.bytes.saturating_mul(1_000_000) / stats.micros
-    }
+    stats
+        .bytes
+        .saturating_mul(1_000_000)
+        .checked_div(stats.micros)
+        .unwrap_or(0)
 }
 
 /// Fetch verified pieces concurrently from multiple sources.
@@ -517,10 +517,8 @@ pub fn fetch_multi(
                         completed = true;
                         break;
                     }
-                    if !completed {
-                        if let Ok(mut failures) = failures.lock() {
-                            failures.push(index);
-                        }
+                    if !completed && let Ok(mut failures) = failures.lock() {
+                        failures.push(index);
                     }
                 }
             });
