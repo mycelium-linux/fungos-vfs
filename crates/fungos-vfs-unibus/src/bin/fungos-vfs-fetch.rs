@@ -1,6 +1,6 @@
 //! Hydrate one VFS path through Unibus and write the verified bytes.
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{fs, io::Write, path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
@@ -61,7 +61,9 @@ fn run() -> anyhow::Result<()> {
         fs::write(&output, &bytes).with_context(|| format!("write {}", output.display()))?;
         println!("fungos-vfs-fetch: ok bytes={}", bytes.len());
     } else {
-        print!("{}", String::from_utf8_lossy(&bytes));
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&bytes)?;
+        stdout.flush()?;
     }
     Ok(())
 }

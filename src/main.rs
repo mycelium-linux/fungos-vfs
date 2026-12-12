@@ -494,6 +494,12 @@ fn anchor_label(anchor: &Anchor) -> String {
     }
 }
 
+/// Write content bytes to a caller's stream without decoding them as text.
+fn write_raw(mut out: impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    out.write_all(bytes)?;
+    out.flush()
+}
+
 fn main() {
     if let Err(error) = run() {
         // `{:#}` rather than `{}`: the outermost message says what failed, the
@@ -545,7 +551,10 @@ fn run() -> anyhow::Result<()> {
             if let Some(output) = output {
                 fs::write(output, bytes)?;
             } else {
-                print!("{}", String::from_utf8_lossy(&bytes));
+                // Content is bytes, not text. `from_utf8_lossy` here silently
+                // replaced every invalid byte in a Git bundle with U+FFFD; the
+                // bundle still verified by header, but index-pack refused it.
+                write_raw(std::io::stdout().lock(), &bytes)?;
             }
         }
         Command::Ls { prefix, json } => {
@@ -2059,4 +2068,17 @@ fn summarize(outcomes: &[ApplyOutcome], report: &fungos_vfs::TransferReport) -> 
         "resumed_from": report.resumed_from,
         "attempts": report.attempts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_stdout_is_binary_safe() {
+        let bytes = vec![0x23, 0x20, b'v', b'2', b'\n', 0x00, 0xff, 0xef, 0xbf, 0xbd, 0x50, 0x41, 0x43, 0x4b];
+        let mut out = Vec::new();
+        write_raw(&mut out, &bytes).unwrap();
+        assert_eq!(out, bytes, "get must not UTF-8-decode content");
+    }
 }
