@@ -302,7 +302,6 @@ impl DiskReplica {
         let hex = id.hex();
         self.root.join(&hex[..2]).join(hex)
     }
-
 }
 
 impl Replica for DiskReplica {
@@ -551,7 +550,11 @@ impl MountedDiskReplica {
                 limit: available,
                 low: 0,
                 reserved: 0,
-                detail: format!("mounted replica {} has {} bytes free", self.root.display(), available),
+                detail: format!(
+                    "mounted replica {} has {} bytes free",
+                    self.root.display(),
+                    available
+                ),
             });
         }
         Ok(())
@@ -764,14 +767,26 @@ impl ReplicaConfig {
     fn durable_identity(spec: &ReplicaSpec) -> Result<(), VfsError> {
         if spec.node_id.as_deref().unwrap_or("").trim().is_empty()
             || spec.site.as_deref().unwrap_or("").trim().is_empty()
-            || spec.failure_domain.as_deref().unwrap_or("").trim().is_empty()
+            || spec
+                .failure_domain
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
         {
             return Err(VfsError::Config(format!(
                 "replica {:?} has legacy/unknown durable identity; re-add it with --node-id, --site, and --failure-domain",
                 spec.name
             )));
         }
-        if spec.kind == "nas" && spec.backing_identity.as_deref().unwrap_or("").trim().is_empty() {
+        if spec.kind == "nas"
+            && spec
+                .backing_identity
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
             return Err(VfsError::Config(format!(
                 "mounted NAS replica {:?} needs --backing-identity",
                 spec.name
@@ -813,7 +828,9 @@ impl ReplicaConfig {
                         if expected != mounted.backing_identity() {
                             return Err(VfsError::Config(format!(
                                 "replica {:?} backing identity mismatch: expected {}, observed {}",
-                                spec.name, expected, mounted.backing_identity()
+                                spec.name,
+                                expected,
+                                mounted.backing_identity()
                             )));
                         }
                     }
@@ -1073,8 +1090,13 @@ mod tests {
                 backing_identity: None,
             }],
         };
-        let error = config.build().expect_err("legacy identity must fail closed");
-        assert!(format!("{error}").contains("legacy/unknown durable identity"), "{error}");
+        let error = config
+            .build()
+            .expect_err("legacy identity must fail closed");
+        assert!(
+            format!("{error}").contains("legacy/unknown durable identity"),
+            "{error}"
+        );
     }
 
     #[test]
