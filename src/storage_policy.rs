@@ -298,7 +298,6 @@ pub struct UnpinRequest {
     pub authorized: bool,
 }
 
-#[must_use]
 pub fn authorize_unpin(request: &UnpinRequest, allowed_actors: &[String]) -> Result<(), String> {
     if !request.authorized {
         return Err("unpin requires explicit authorization".into());
