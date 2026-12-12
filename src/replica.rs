@@ -302,7 +302,6 @@ impl DiskReplica {
         let hex = id.hex();
         self.root.join(&hex[..2]).join(hex)
     }
-
 }
 
 impl Replica for DiskReplica {
@@ -474,24 +473,43 @@ impl MountedDiskReplica {
         let root = root.into();
         let meta = fs::metadata(&root)?;
         if !meta.is_dir() {
-            return Err(VfsError::Config(format!("mounted replica {} is not a directory", root.display())));
+            return Err(VfsError::Config(format!(
+                "mounted replica {} is not a directory",
+                root.display()
+            )));
         }
         use std::os::unix::fs::MetadataExt;
-        Ok(Self { name: name.into(), root, device: meta.dev(), inode: meta.ino(), writable: true })
+        Ok(Self {
+            name: name.into(),
+            root,
+            device: meta.dev(),
+            inode: meta.ino(),
+            writable: true,
+        })
     }
 
     #[must_use]
-    pub fn read_only(mut self) -> Self { self.writable = false; self }
+    pub fn read_only(mut self) -> Self {
+        self.writable = false;
+        self
+    }
 
     fn check(&self) -> Result<(), VfsError> {
         let meta = fs::metadata(&self.root).map_err(|error| {
-            VfsError::Config(format!("mounted replica {} is unavailable: {error}", self.root.display()))
+            VfsError::Config(format!(
+                "mounted replica {} is unavailable: {error}",
+                self.root.display()
+            ))
         })?;
         use std::os::unix::fs::MetadataExt;
         if meta.dev() != self.device || meta.ino() != self.inode {
             return Err(VfsError::Config(format!(
                 "mounted replica {} changed backing identity (expected dev/inode {}/{}, found {}/{})",
-                self.root.display(), self.device, self.inode, meta.dev(), meta.ino()
+                self.root.display(),
+                self.device,
+                self.inode,
+                meta.dev(),
+                meta.ino()
             )));
         }
         Ok(())
@@ -532,7 +550,11 @@ impl MountedDiskReplica {
                 limit: available,
                 low: 0,
                 reserved: 0,
-                detail: format!("mounted replica {} has {} bytes free", self.root.display(), available),
+                detail: format!(
+                    "mounted replica {} has {} bytes free",
+                    self.root.display(),
+                    available
+                ),
             });
         }
         Ok(())
@@ -541,46 +563,79 @@ impl MountedDiskReplica {
 
 #[cfg(unix)]
 impl Replica for MountedDiskReplica {
-    fn name(&self) -> &str { &self.name }
+    fn name(&self) -> &str {
+        &self.name
+    }
 
     fn fetch(&self, id: &ContentId, _size: u64) -> Result<Vec<u8>, VfsError> {
         self.check()?;
         let path = self.path_for(id);
         let bytes = fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound { VfsError::NotHydrated(id.to_string()) } else { VfsError::Io(error) }
+            if error.kind() == std::io::ErrorKind::NotFound {
+                VfsError::NotHydrated(id.to_string())
+            } else {
+                VfsError::Io(error)
+            }
         })?;
         self.check()?;
         if ContentId::from_bytes(&bytes) != *id {
-            return Err(VfsError::InvalidContentId(format!("{} holds bytes that hash to something else", path.display())));
+            return Err(VfsError::InvalidContentId(format!(
+                "{} holds bytes that hash to something else",
+                path.display()
+            )));
         }
         Ok(bytes)
     }
 
     fn put(&self, id: &ContentId, bytes: &[u8]) -> Result<Stored, VfsError> {
-        if !self.writable { return Err(VfsError::ReadOnly); }
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
         self.check()?;
         self.require_headroom(bytes.len() as u64)?;
         let path = self.path_for(id);
-        if path.is_file() { return Ok(Stored::AlreadyPresent); }
-        let parent = path.parent().ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
+        if path.is_file() {
+            return Ok(Stored::AlreadyPresent);
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
         fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".{}.{}.{}", id.hex(), std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let temporary = parent.join(format!(
+            ".{}.{}.{}",
+            id.hex(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::write(&temporary, bytes)?;
         fs::rename(&temporary, &path)?;
-        if let Ok(dir) = fs::File::open(parent) { let _ = dir.sync_all(); }
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         self.check()?;
         Ok(Stored::Added)
     }
 
     fn put_from_path(&self, id: &ContentId, source: &Path) -> Result<Stored, VfsError> {
-        if !self.writable { return Err(VfsError::ReadOnly); }
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
         self.check()?;
         self.require_headroom(fs::metadata(source)?.len())?;
         let path = self.path_for(id);
-        if path.is_file() { return Ok(Stored::AlreadyPresent); }
-        let parent = path.parent().ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
+        if path.is_file() {
+            return Ok(Stored::AlreadyPresent);
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
         fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".{}.{}.{}", id.hex(), std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let temporary = parent.join(format!(
+            ".{}.{}.{}",
+            id.hex(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let result = (|| -> Result<Stored, VfsError> {
             let mut input = fs::File::open(source)?;
             let mut output = fs::File::create(&temporary)?;
@@ -589,24 +644,37 @@ impl Replica for MountedDiskReplica {
             loop {
                 use std::io::Read as _;
                 let read = input.read(&mut buffer)?;
-                if read == 0 { break; }
+                if read == 0 {
+                    break;
+                }
                 hasher.update(&buffer[..read]);
                 use std::io::Write as _;
                 output.write_all(&buffer[..read])?;
             }
             output.sync_all()?;
             let actual = format!("blake3:{}", hasher.finalize().to_hex());
-            if actual != id.0 { return Err(VfsError::InvalidContentId(format!("{} holds bytes that hash to {actual}", source.display()))); }
+            if actual != id.0 {
+                return Err(VfsError::InvalidContentId(format!(
+                    "{} holds bytes that hash to {actual}",
+                    source.display()
+                )));
+            }
             fs::rename(&temporary, &path)?;
-            if let Ok(dir) = fs::File::open(parent) { let _ = dir.sync_all(); }
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
             Ok(Stored::Added)
         })();
-        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
         self.check()?;
         result
     }
 
-    fn writable(&self) -> bool { self.writable }
+    fn writable(&self) -> bool {
+        self.writable
+    }
 }
 
 /// One configured replica, as it is written down.
@@ -699,14 +767,26 @@ impl ReplicaConfig {
     fn durable_identity(spec: &ReplicaSpec) -> Result<(), VfsError> {
         if spec.node_id.as_deref().unwrap_or("").trim().is_empty()
             || spec.site.as_deref().unwrap_or("").trim().is_empty()
-            || spec.failure_domain.as_deref().unwrap_or("").trim().is_empty()
+            || spec
+                .failure_domain
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
         {
             return Err(VfsError::Config(format!(
                 "replica {:?} has legacy/unknown durable identity; re-add it with --node-id, --site, and --failure-domain",
                 spec.name
             )));
         }
-        if spec.kind == "nas" && spec.backing_identity.as_deref().unwrap_or("").trim().is_empty() {
+        if spec.kind == "nas"
+            && spec
+                .backing_identity
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
             return Err(VfsError::Config(format!(
                 "mounted NAS replica {:?} needs --backing-identity",
                 spec.name
@@ -738,18 +818,27 @@ impl ReplicaConfig {
                 "nas" | "mounted" => {
                     Self::durable_identity(spec)?;
                     let path = spec.path.clone().ok_or_else(|| {
-                        VfsError::Config(format!("replica {:?} is a mounted NAS and needs a path", spec.name))
+                        VfsError::Config(format!(
+                            "replica {:?} is a mounted NAS and needs a path",
+                            spec.name
+                        ))
                     })?;
                     let mounted = MountedDiskReplica::new(spec.name.clone(), path)?;
                     if let Some(expected) = spec.backing_identity.as_deref() {
                         if expected != mounted.backing_identity() {
                             return Err(VfsError::Config(format!(
                                 "replica {:?} backing identity mismatch: expected {}, observed {}",
-                                spec.name, expected, mounted.backing_identity()
+                                spec.name,
+                                expected,
+                                mounted.backing_identity()
                             )));
                         }
                     }
-                    if spec.read_only { Arc::new(mounted.read_only()) } else { Arc::new(mounted) }
+                    if spec.read_only {
+                        Arc::new(mounted.read_only())
+                    } else {
+                        Arc::new(mounted)
+                    }
                 }
                 "provider" => {
                     let endpoint = spec.endpoint.clone().ok_or_else(|| {
@@ -1001,8 +1090,13 @@ mod tests {
                 backing_identity: None,
             }],
         };
-        let error = config.build().expect_err("legacy identity must fail closed");
-        assert!(format!("{error}").contains("legacy/unknown durable identity"), "{error}");
+        let error = config
+            .build()
+            .expect_err("legacy identity must fail closed");
+        assert!(
+            format!("{error}").contains("legacy/unknown durable identity"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1102,7 +1196,6 @@ mod tests {
         assert!(!root.exists(), "nothing was written there");
     }
 }
-
 
 #[cfg(all(test, unix))]
 mod mounted_tests {

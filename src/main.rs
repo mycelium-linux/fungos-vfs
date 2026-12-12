@@ -1250,10 +1250,12 @@ fn run() -> anyhow::Result<()> {
                         match source.fetch(id, 0) {
                             Ok(bytes) if ContentId::from_bytes(&bytes) == *id => {
                                 let spec = config.spec(&destination);
-                                let receipt_host = host.as_deref()
+                                let receipt_host = host
+                                    .as_deref()
                                     .or_else(|| spec.and_then(|s| s.node_id.as_deref()))
                                     .unwrap_or("");
-                                let receipt_domain = storage_domain.as_deref()
+                                let receipt_domain = storage_domain
+                                    .as_deref()
                                     .or_else(|| spec.and_then(|s| s.failure_domain.as_deref()))
                                     .unwrap_or("");
                                 vfs.record_replica_receipt_with(
