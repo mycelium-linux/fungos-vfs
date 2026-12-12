@@ -824,15 +824,15 @@ impl ReplicaConfig {
                         ))
                     })?;
                     let mounted = MountedDiskReplica::new(spec.name.clone(), path)?;
-                    if let Some(expected) = spec.backing_identity.as_deref() {
-                        if expected != mounted.backing_identity() {
-                            return Err(VfsError::Config(format!(
-                                "replica {:?} backing identity mismatch: expected {}, observed {}",
-                                spec.name,
-                                expected,
-                                mounted.backing_identity()
-                            )));
-                        }
+                    if let Some(expected) = spec.backing_identity.as_deref()
+                        && expected != mounted.backing_identity()
+                    {
+                        return Err(VfsError::Config(format!(
+                            "replica {:?} backing identity mismatch: expected {}, observed {}",
+                            spec.name,
+                            expected,
+                            mounted.backing_identity()
+                        )));
                     }
                     if spec.read_only {
                         Arc::new(mounted.read_only())
