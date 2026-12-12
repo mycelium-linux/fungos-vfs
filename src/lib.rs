@@ -28,6 +28,7 @@ mod provider;
 mod quic;
 mod replica;
 mod session;
+mod storage_policy;
 mod store;
 mod stream;
 mod sync;
@@ -76,12 +77,17 @@ pub use provider::{
 };
 pub use quic::{SyncServer, pull_over_quic, pull_over_quic_with};
 pub use replica::{
-    DiskReplica, Fetched, FetchedRange, Hydrated, Replica, ReplicaConfig, ReplicaSpec, Replicas,
-    Replicated, Stored, config_path as replica_config_path,
+    DiskReplica, Fetched, FetchedRange, Hydrated, MountedDiskReplica, Replica, ReplicaConfig,
+    ReplicaSpec, Replicas, Replicated, Stored, config_path as replica_config_path,
 };
 pub use session::{
     Role, Session, SessionSummary, ToolCall, Turn, Usage, blob_key as session_blob_key,
     record_key as session_record_key,
+};
+pub use storage_policy::{
+    PinPolicy, Placement, PlacementMode, PlacementPolicy, ReadbackReceipt, ScrubObject,
+    ScrubReport, StorageCapability, StorageHealth, StorageKind, UnpinRequest, authorize_unpin,
+    has_independent_receipts, plan_placements, plan_scrub,
 };
 pub use store::ObjectIdentity;
 pub use stream::{MAX_FRAME, PullClient, Resume, STREAM_VERSION, SnapshotHeader, StreamRequest};
