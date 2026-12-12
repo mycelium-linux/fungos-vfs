@@ -338,6 +338,18 @@ enum Command {
         /// local domain.
         #[arg(long)]
         storage_domain: Option<String>,
+        /// Stable node identity for a durable replica. Required for disk/nas.
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Site identity for a durable replica.
+        #[arg(long)]
+        site: Option<String>,
+        /// Failure domain recorded on the replica and its receipts.
+        #[arg(long)]
+        failure_domain: Option<String>,
+        /// Observed backing identity for a mounted NAS path.
+        #[arg(long)]
+        backing_identity: Option<String>,
         /// Only the prefix to push or verify.
         #[arg(long, default_value = "")]
         prefix: String,
@@ -1082,6 +1094,10 @@ fn run() -> anyhow::Result<()> {
             read_only,
             host,
             storage_domain,
+            node_id,
+            site,
+            failure_domain,
+            backing_identity,
             prefix,
             history,
             dry_run,
@@ -1096,6 +1112,10 @@ fn run() -> anyhow::Result<()> {
                     path,
                     endpoint,
                     read_only,
+                    node_id: node_id.or(host.clone()),
+                    site,
+                    failure_domain: failure_domain.or(storage_domain.clone()),
+                    backing_identity,
                 });
                 // Built before it is saved: a replica this build cannot reach is
                 // a typo to fix now, not a backup that has been failing for a week.
@@ -1229,12 +1249,19 @@ fn run() -> anyhow::Result<()> {
                         }
                         match source.fetch(id, 0) {
                             Ok(bytes) if ContentId::from_bytes(&bytes) == *id => {
+                                let spec = config.spec(&destination);
+                                let receipt_host = host.as_deref()
+                                    .or_else(|| spec.and_then(|s| s.node_id.as_deref()))
+                                    .unwrap_or("");
+                                let receipt_domain = storage_domain.as_deref()
+                                    .or_else(|| spec.and_then(|s| s.failure_domain.as_deref()))
+                                    .unwrap_or("");
                                 vfs.record_replica_receipt_with(
                                     id,
                                     &destination,
                                     bytes.len() as u64,
-                                    host.as_deref().unwrap_or(""),
-                                    storage_domain.as_deref().unwrap_or(""),
+                                    receipt_host,
+                                    receipt_domain,
                                 )?;
                                 verified += 1;
                                 outcomes.push(serde_json::json!({
