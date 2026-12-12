@@ -473,24 +473,43 @@ impl MountedDiskReplica {
         let root = root.into();
         let meta = fs::metadata(&root)?;
         if !meta.is_dir() {
-            return Err(VfsError::Config(format!("mounted replica {} is not a directory", root.display())));
+            return Err(VfsError::Config(format!(
+                "mounted replica {} is not a directory",
+                root.display()
+            )));
         }
         use std::os::unix::fs::MetadataExt;
-        Ok(Self { name: name.into(), root, device: meta.dev(), inode: meta.ino(), writable: true })
+        Ok(Self {
+            name: name.into(),
+            root,
+            device: meta.dev(),
+            inode: meta.ino(),
+            writable: true,
+        })
     }
 
     #[must_use]
-    pub fn read_only(mut self) -> Self { self.writable = false; self }
+    pub fn read_only(mut self) -> Self {
+        self.writable = false;
+        self
+    }
 
     fn check(&self) -> Result<(), VfsError> {
         let meta = fs::metadata(&self.root).map_err(|error| {
-            VfsError::Config(format!("mounted replica {} is unavailable: {error}", self.root.display()))
+            VfsError::Config(format!(
+                "mounted replica {} is unavailable: {error}",
+                self.root.display()
+            ))
         })?;
         use std::os::unix::fs::MetadataExt;
         if meta.dev() != self.device || meta.ino() != self.inode {
             return Err(VfsError::Config(format!(
                 "mounted replica {} changed backing identity (expected dev/inode {}/{}, found {}/{})",
-                self.root.display(), self.device, self.inode, meta.dev(), meta.ino()
+                self.root.display(),
+                self.device,
+                self.inode,
+                meta.dev(),
+                meta.ino()
             )));
         }
         Ok(())
@@ -505,44 +524,77 @@ impl MountedDiskReplica {
 
 #[cfg(unix)]
 impl Replica for MountedDiskReplica {
-    fn name(&self) -> &str { &self.name }
+    fn name(&self) -> &str {
+        &self.name
+    }
 
     fn fetch(&self, id: &ContentId, _size: u64) -> Result<Vec<u8>, VfsError> {
         self.check()?;
         let path = self.path_for(id);
         let bytes = fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound { VfsError::NotHydrated(id.to_string()) } else { VfsError::Io(error) }
+            if error.kind() == std::io::ErrorKind::NotFound {
+                VfsError::NotHydrated(id.to_string())
+            } else {
+                VfsError::Io(error)
+            }
         })?;
         self.check()?;
         if ContentId::from_bytes(&bytes) != *id {
-            return Err(VfsError::InvalidContentId(format!("{} holds bytes that hash to something else", path.display())));
+            return Err(VfsError::InvalidContentId(format!(
+                "{} holds bytes that hash to something else",
+                path.display()
+            )));
         }
         Ok(bytes)
     }
 
     fn put(&self, id: &ContentId, bytes: &[u8]) -> Result<Stored, VfsError> {
-        if !self.writable { return Err(VfsError::ReadOnly); }
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
         self.check()?;
         let path = self.path_for(id);
-        if path.is_file() { return Ok(Stored::AlreadyPresent); }
-        let parent = path.parent().ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
+        if path.is_file() {
+            return Ok(Stored::AlreadyPresent);
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
         fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".{}.{}.{}", id.hex(), std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let temporary = parent.join(format!(
+            ".{}.{}.{}",
+            id.hex(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::write(&temporary, bytes)?;
         fs::rename(&temporary, &path)?;
-        if let Ok(dir) = fs::File::open(parent) { let _ = dir.sync_all(); }
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         self.check()?;
         Ok(Stored::Added)
     }
 
     fn put_from_path(&self, id: &ContentId, source: &Path) -> Result<Stored, VfsError> {
-        if !self.writable { return Err(VfsError::ReadOnly); }
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
         self.check()?;
         let path = self.path_for(id);
-        if path.is_file() { return Ok(Stored::AlreadyPresent); }
-        let parent = path.parent().ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
+        if path.is_file() {
+            return Ok(Stored::AlreadyPresent);
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.display().to_string()))?;
         fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".{}.{}.{}", id.hex(), std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let temporary = parent.join(format!(
+            ".{}.{}.{}",
+            id.hex(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let result = (|| -> Result<Stored, VfsError> {
             let mut input = fs::File::open(source)?;
             let mut output = fs::File::create(&temporary)?;
@@ -551,24 +603,37 @@ impl Replica for MountedDiskReplica {
             loop {
                 use std::io::Read as _;
                 let read = input.read(&mut buffer)?;
-                if read == 0 { break; }
+                if read == 0 {
+                    break;
+                }
                 hasher.update(&buffer[..read]);
                 use std::io::Write as _;
                 output.write_all(&buffer[..read])?;
             }
             output.sync_all()?;
             let actual = format!("blake3:{}", hasher.finalize().to_hex());
-            if actual != id.0 { return Err(VfsError::InvalidContentId(format!("{} holds bytes that hash to {actual}", source.display()))); }
+            if actual != id.0 {
+                return Err(VfsError::InvalidContentId(format!(
+                    "{} holds bytes that hash to {actual}",
+                    source.display()
+                )));
+            }
             fs::rename(&temporary, &path)?;
-            if let Ok(dir) = fs::File::open(parent) { let _ = dir.sync_all(); }
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
             Ok(Stored::Added)
         })();
-        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
         self.check()?;
         result
     }
 
-    fn writable(&self) -> bool { self.writable }
+    fn writable(&self) -> bool {
+        self.writable
+    }
 }
 
 /// One configured replica, as it is written down.
@@ -664,10 +729,17 @@ impl ReplicaConfig {
                 }
                 "nas" | "mounted" => {
                     let path = spec.path.clone().ok_or_else(|| {
-                        VfsError::Config(format!("replica {:?} is a mounted NAS and needs a path", spec.name))
+                        VfsError::Config(format!(
+                            "replica {:?} is a mounted NAS and needs a path",
+                            spec.name
+                        ))
                     })?;
                     let mounted = MountedDiskReplica::new(spec.name.clone(), path)?;
-                    if spec.read_only { Arc::new(mounted.read_only()) } else { Arc::new(mounted) }
+                    if spec.read_only {
+                        Arc::new(mounted.read_only())
+                    } else {
+                        Arc::new(mounted)
+                    }
                 }
                 "provider" => {
                     let endpoint = spec.endpoint.clone().ok_or_else(|| {
@@ -992,7 +1064,6 @@ mod tests {
         assert!(!root.exists(), "nothing was written there");
     }
 }
-
 
 #[cfg(all(test, unix))]
 mod mounted_tests {
