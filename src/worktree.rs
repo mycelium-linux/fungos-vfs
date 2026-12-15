@@ -789,9 +789,12 @@ fn checkout_leased(
         .into_iter()
         .filter(|entry| entry.path.starts_with(&needle) && entry.hydration == Hydration::Present)
         .collect();
-    let deleted = read_recording(vfs, namespace)?
-        .map(|recording| recording.removed)
+    let recording = read_recording(vfs, namespace)?;
+    let deleted = recording
+        .as_ref()
+        .map(|recording| recording.removed.clone())
         .unwrap_or_default();
+    let staged = recording.as_ref().is_some_and(|recording| recording.staged);
 
     let mut plan: Vec<(String, ContentId, PathBuf)> = Vec::new();
     let mut remove_plan: Vec<(String, PathBuf)> = Vec::new();
@@ -873,6 +876,16 @@ fn checkout_leased(
         fs::remove_file(&target).with_context(|| format!("removing {}", target.display()))?;
         report.removed += 1;
         let _ = rel;
+    }
+    if staged {
+        let Some(entry) = vfs.file(&staged_patch_key(namespace))? else {
+            bail!(
+                "recording for {namespace} says it has staged changes but {} is missing",
+                staged_patch_key(namespace)
+            );
+        };
+        let patch = vfs.content(&entry.content_id)?;
+        apply_staged_patch(&options.path, &patch)?;
     }
 
     // This machine now has a recording of its own: the same address, the same
@@ -1151,6 +1164,11 @@ pub struct WorktreeRecording {
     /// to name it or a checkout on the far side cannot apply the deletion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// Whether a staged-index patch travels beside this sidecar. The patch is
+    /// stored as bytes under `staged_patch_key`, so index/worktree divergence is
+    /// preserved instead of only staging the final worktree content.
+    #[serde(default)]
+    pub staged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1163,6 +1181,64 @@ pub struct WorktreeRecording {
 #[must_use]
 pub fn recording_key(namespace: &str) -> String {
     format!("git/{}/recording.json", namespace.trim_matches('/'))
+}
+
+/// Where a recording's staged-index patch lives. Kept next to the sidecar so a
+/// normal VFS sync carries it without a second Git store.
+#[must_use]
+pub fn staged_patch_key(namespace: &str) -> String {
+    format!("git/{}/staged.patch", namespace.trim_matches('/'))
+}
+
+fn staged_patch(root: &Path) -> Result<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-renames",
+            "--no-ext-diff",
+        ])
+        .output()
+        .with_context(|| format!("reading staged diff in {}", root.display()))?;
+    if !output.status.success() {
+        bail!(
+            "git diff --cached failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn apply_staged_patch(root: &Path, patch: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("applying staged diff in {}", root.display()))?;
+    child
+        .stdin
+        .take()
+        .context("opening git apply stdin")?
+        .write_all(patch)
+        .context("writing staged diff to git apply")?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "git apply --cached failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn recording_identity(namespace: &str) -> (String, String) {
@@ -1209,6 +1285,7 @@ fn write_recording(
         .into_iter()
         .filter_map(|(path, entry)| (entry.op == Planned::Remove).then_some(path))
         .collect();
+    let patch = staged_patch(Path::new(&known.path))?;
     let recording = WorktreeRecording {
         schema: RECORDING_SCHEMA.to_string(),
         project,
@@ -1220,6 +1297,7 @@ fn write_recording(
         base_commit: head.clone(),
         head,
         removed,
+        staged: !patch.is_empty(),
         task: options.task.clone(),
         session: options.session.clone(),
         actor: vfs.writer().actor.clone(),
@@ -1227,9 +1305,20 @@ fn write_recording(
     };
     let bytes = serde_json::to_vec_pretty(&recording)?;
     let key = recording_key(&known.prefix);
+    let patch_key = staged_patch_key(&known.prefix);
     let previous = vfs.worktree().to_string();
     vfs.set_worktree("");
-    let written = vfs.put(&key, &bytes, "application/json", Expect::Any);
+    let written = (|| -> Result<()> {
+        if patch.is_empty() {
+            if vfs.file(&patch_key)?.is_some() {
+                vfs.remove(&patch_key)?;
+            }
+        } else {
+            vfs.put(&patch_key, &patch, "text/x-diff", Expect::Any)?;
+        }
+        vfs.put(&key, &bytes, "application/json", Expect::Any)?;
+        Ok(())
+    })();
     vfs.set_worktree(previous);
     written?;
     Ok(key)
@@ -2460,6 +2549,68 @@ mod tests {
         assert_eq!(
             fs::read(target.join("src/f002.txt")).unwrap(),
             body(2, " (uncommitted)").as_bytes()
+        );
+    }
+
+    #[test]
+    fn staged_index_state_survives_a_cross_machine_checkout() {
+        let base = scratch("staged-checkout");
+        let (origin, _) = repository(&base, 4);
+        let (thread, wt) = thread_clone(&base, &origin, false);
+        let mut vfs = open_vfs(&base);
+        crate::project::attach(&mut vfs, &thread, Some("thread"), "projects", false).unwrap();
+        materialize(&mut vfs, &thread, "worker-a", &wt, None, "projects").unwrap();
+        write(&wt.join("src/new-staged.txt"), "new staged\n");
+        write(&wt.join("src/file000.txt"), &body(0, " (staged)"));
+        write(&wt.join("src/file001.txt"), &body(1, " (unstaged)"));
+        run(&wt, &["add", "src/new-staged.txt", "src/file000.txt"]);
+        run(&wt, &["rm", "-q", "src/file002.txt"]);
+
+        record(&mut vfs, "worker-a", &RecordOptions::new("agent")).unwrap();
+        let state = state(&vfs, "worker-a").unwrap().unwrap();
+        let sidecar: WorktreeRecording =
+            serde_json::from_slice(&vfs.get(&recording_key(&state.prefix)).unwrap()).unwrap();
+        assert!(sidecar.staged, "recording names the staged patch");
+
+        // No marker: the sidecar travels with git/ and drives the checkout.
+        vfs.remove(".fungos/projects/thread.json").unwrap();
+        let target = thread.join("resume-staged");
+        crate::project::git(
+            &thread,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &target.to_string_lossy(),
+                &sidecar.base_commit,
+            ],
+        )
+        .unwrap();
+        checkout(
+            &mut vfs,
+            &CheckoutOptions {
+                name: "worker-a".into(),
+                path: target.clone(),
+                project: Some("thread".to_string()),
+                prefix: "projects".into(),
+                commit: None,
+                force: false,
+                to_base: true,
+                owner: "agent:resume".into(),
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+        )
+        .unwrap();
+
+        let status = run(&target, &["status", "--porcelain=v1"]);
+        assert!(status.contains("A  src/new-staged.txt"), "{status}");
+        assert!(status.contains("M  src/file000.txt"), "{status}");
+        assert!(status.contains("D  src/file002.txt"), "{status}");
+        assert!(status.contains(" M src/file001.txt"), "{status}");
+        assert_eq!(
+            fs::read(target.join("src/file001.txt")).unwrap(),
+            body(1, " (unstaged)").as_bytes()
         );
     }
 
