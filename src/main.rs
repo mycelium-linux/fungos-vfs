@@ -63,6 +63,18 @@ enum Command {
         #[arg(long)]
         base: Option<String>,
     },
+    /// Bind an already-staged content id to a namespace path without copying
+    /// payload bytes. Repeating the same bind is idempotent.
+    Bind {
+        path: String,
+        content_id: String,
+        #[arg(long, default_value = "application/octet-stream")]
+        media_type: String,
+        #[arg(long)]
+        expected_version: Option<u64>,
+        #[arg(long)]
+        base: Option<String>,
+    },
     Get {
         path: String,
         #[arg(long)]
@@ -532,6 +544,28 @@ fn run() -> anyhow::Result<()> {
                 (None, None) => Expect::Any,
             };
             let entry = vfs.put(&path, &bytes, &media_type, expect)?;
+            println!("{}", serde_json::to_string_pretty(&entry)?);
+        }
+        Command::Bind {
+            path,
+            content_id,
+            media_type,
+            expected_version,
+            base,
+        } => {
+            let content_id = ContentId::parse(&content_id)
+                .map_err(|error| anyhow::anyhow!("--content-id: {error:?}"))?;
+            let base_id = base
+                .as_deref()
+                .map(ContentId::parse)
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("--base: {error:?}"))?;
+            let expect = match (&base_id, expected_version) {
+                (Some(base), _) => Expect::Base(base),
+                (None, Some(version)) => Expect::Version(version),
+                (None, None) => Expect::Any,
+            };
+            let entry = vfs.bind(&path, &content_id, &media_type, expect)?;
             println!("{}", serde_json::to_string_pretty(&entry)?);
         }
         Command::Get { path, output } => {

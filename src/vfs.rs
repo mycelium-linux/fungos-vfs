@@ -1327,6 +1327,127 @@ impl Vfs {
         self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))
     }
 
+    /// Bind bytes that are already staged under `content_id` to a namespace path.
+    ///
+    /// This is deliberately separate from [`Vfs::put`]: the caller has no bytes
+    /// to hand over, only the content address a stage operation returned. The
+    /// object must already be present in this root's content store, so the bind
+    /// is a metadata-only commit rather than a second copy of the payload.
+    ///
+    /// The namespace entry, version, sync op and change-feed row are written in
+    /// one transaction. Repeating the same bind is idempotent: an already-present
+    /// head with the same content id is returned without inventing another
+    /// version or event. That is what lets an at-least-once consumer replay a
+    /// confirmation without producing a second logical binding.
+    pub fn bind(
+        &mut self,
+        path: &str,
+        content_id: &ContentId,
+        media_type: &str,
+        expect: Expect<'_>,
+    ) -> Result<FileEntry, VfsError> {
+        if self.role == NodeRole::Cache {
+            return Err(VfsError::ReadOnly);
+        }
+        let path = normalize_path(path)?;
+        let size = self
+            .blobs
+            .object_identity(content_id)
+            .map(|identity| identity.size)
+            .ok_or_else(|| VfsError::NotFound(content_id.to_string()))?;
+        let current = self.file(&path)?;
+        match expect {
+            Expect::Any => {}
+            Expect::Version(expected) => {
+                let current_version = current.as_ref().map_or(0, |entry| entry.version);
+                if current_version != expected {
+                    return Err(VfsError::Conflict {
+                        expected,
+                        current: current_version,
+                    });
+                }
+            }
+            Expect::Base(expected) => {
+                let current_id = current.as_ref().map(|entry| &entry.content_id);
+                if current_id != Some(expected) {
+                    return Err(VfsError::Fenced {
+                        path: path.clone(),
+                        expected: expected.to_string(),
+                        current: current_id
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "nothing".to_string()),
+                    });
+                }
+            }
+        }
+        if let Some(entry) = &current
+            && entry.content_id == *content_id
+            && entry.hydration == Hydration::Present
+        {
+            return Ok(entry.clone());
+        }
+        let version = self.next_version(&path)?;
+        let now = now_ms();
+        let stamp = self.stamp()?;
+        let base = current.as_ref().map(|entry| entry.content_id.0.clone());
+        // Replacing content keeps the mode, exactly as `put` does. A path with
+        // no head starts readable.
+        let mode = current
+            .as_ref()
+            .map_or(DEFAULT_MODE, |entry| entry.mode);
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO files(path,content_id,size,media_type,version,hydration,pinned,updated_at_ms,mode)
+             VALUES(?1,?2,?3,?4,?5,'present',0,?6,?7)
+             ON CONFLICT(path) DO UPDATE SET content_id=excluded.content_id,size=excluded.size,
+               media_type=excluded.media_type,version=excluded.version,hydration='present',
+               updated_at_ms=excluded.updated_at_ms,mode=excluded.mode",
+            params![
+                path,
+                content_id.to_string(),
+                size as i64,
+                media_type,
+                version as i64,
+                now,
+                i64::from(mode & 0o7777)
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO versions(path,version,content_id,size,created_at_ms,actor,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                path,
+                version as i64,
+                content_id.to_string(),
+                size as i64,
+                now,
+                stamp.actor,
+                stamp.origin
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_queue(op,path,version,content_id,created_at_ms,actor,origin,
+                                    hlc_ms,hlc_counter,base_content_id,worktree,store)
+             VALUES('upsert',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                path,
+                version as i64,
+                content_id.to_string(),
+                now,
+                stamp.actor,
+                stamp.origin,
+                stamp.hlc.ms,
+                i64::from(stamp.hlc.counter),
+                base,
+                stamp.worktree,
+                stamp.store,
+            ],
+        )?;
+        note_change(&tx, &path, "upsert", Some(content_id), &stamp.who(), now)?;
+        tx.commit()?;
+        self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))
+    }
+
     pub fn register_placeholder(
         &mut self,
         path: &str,
@@ -2959,6 +3080,78 @@ mod tests {
         assert_eq!(vfs.cached_bytes().unwrap(), 0);
         assert_eq!(vfs.gc().unwrap(), 1);
         assert!(object_files(&cas).is_empty());
+    }
+
+    #[test]
+    fn bind_commits_staged_content_without_rewriting_the_object() {
+        let temp = tempfile::tempdir().unwrap();
+        let cas = temp.path().join("cas");
+        let mut stage =
+            Vfs::open_with(temp.path().join("stage"), NodeRole::Full, Some(&cas)).unwrap();
+        let bytes = b"a small authorized fixture, not a watched path yet";
+        let id = stage
+            .put_cache("fixture/source.bin", bytes, "application/octet-stream")
+            .unwrap();
+        stage.pin_cache(&id, true).unwrap();
+        let before = stage.blobs.object_identity(&id).unwrap();
+
+        let mut root =
+            Vfs::open_with(temp.path().join("root"), NodeRole::Full, Some(&cas)).unwrap();
+        let cursor = root.latest_change_id().unwrap();
+        let bound = root
+            .bind("watched/source.bin", &id, "application/octet-stream", Expect::Any)
+            .unwrap();
+        assert_eq!(bound.content_id, id);
+        assert_eq!(bound.version, 1);
+        assert_eq!(bound.hydration, Hydration::Present);
+        assert_eq!(root.get("watched/source.bin").unwrap(), bytes);
+
+        let after = root.blobs.object_identity(&id).unwrap();
+        assert_eq!(before.device, after.device, "bind reused the object");
+        assert_eq!(before.inode, after.inode, "bind did not rewrite the object");
+        assert_eq!(before.size, after.size);
+        let changes = root.changes(cursor, "", "", 10).unwrap();
+        assert_eq!(changes.len(), 1, "one logical binding event");
+        assert_eq!(changes[0].path, "watched/source.bin");
+        assert_eq!(changes[0].content_id.as_ref(), Some(&id));
+
+        // The staged cache entry is still intact, so a declined or cancelled
+        // bind leaves the artifact recoverable under the same CID.
+        assert_eq!(stage.cache_entries().unwrap()[0].content_id, id);
+        assert_eq!(stage.content(&id).unwrap(), bytes);
+    }
+
+    #[test]
+    fn bind_replay_is_idempotent_and_does_not_invent_a_second_job() {
+        let (temp, mut vfs) = workspace();
+        let id = vfs
+            .put_cache("fixture/source.bin", b"one staged fixture", "video/mp4")
+            .unwrap();
+        let first = vfs
+            .bind("watched/source.mp4", &id, "video/mp4", Expect::Any)
+            .unwrap();
+        let cursor = vfs.latest_change_id().unwrap();
+        let second = vfs
+            .bind("watched/source.mp4", &id, "video/mp4", Expect::Any)
+            .unwrap();
+        assert_eq!(first.version, second.version);
+        assert_eq!(first.updated_at_ms, second.updated_at_ms);
+        assert_eq!(vfs.history("watched/source.mp4").unwrap().len(), 1);
+        assert!(
+            vfs.changes(cursor, "", "", 10).unwrap().is_empty(),
+            "a replay does not append a second binding event"
+        );
+
+        let missing = ContentId::from_bytes(b"never staged");
+        assert!(matches!(
+            vfs.bind("watched/missing.mp4", &missing, "video/mp4", Expect::Any),
+            Err(VfsError::NotFound(_))
+        ));
+        assert!(
+            vfs.file("watched/missing.mp4").unwrap().is_none(),
+            "a missing source cannot create a dangling destination"
+        );
+        drop(temp);
     }
 
     #[test]
