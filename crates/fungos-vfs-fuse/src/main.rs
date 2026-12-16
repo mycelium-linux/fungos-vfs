@@ -516,6 +516,20 @@ impl State {
         }
     }
 
+    /// Move the source inode to the target name, as POSIX rename requires.
+    /// Reusing the source inode gives the kernel's target dentry the inode whose
+    /// bytes were just committed instead of the replaced inode's cached pages.
+    fn move_inode(&mut self, from: &str, to: &str) -> u64 {
+        let source = self.ino_for(from, false);
+        self.forget(to);
+        self.forget(from);
+        self.inodes.insert(to.to_string(), source);
+        self.paths.insert(source, to.to_string());
+        self.dirs.remove(from);
+        self.invalidate_children();
+        source
+    }
+
     fn entry(&self, path: &str) -> Option<FileEntry> {
         self.vfs.file(path).ok().flatten()
     }
@@ -768,12 +782,7 @@ impl State {
         let bytes = self.vfs.get(from)?;
         self.vfs.put(to, &bytes, &source.media_type, Expect::Any)?;
         self.vfs.remove(from)?;
-        self.forget(from);
-        // Keep the target addressable after the source inode is forgotten. A
-        // kernel dentry may be invalidated by the rename, and a missing path
-        // mapping would turn the next lookup into a transient ENOENT.
-        self.ino_for(to, false);
-        self.invalidate_children();
+        self.move_inode(from, to);
         Ok(())
     }
 
@@ -1601,9 +1610,7 @@ impl Filesystem for FungosFs {
         }
         match state.vfs.rename(&from, &to) {
             Ok(_) => {
-                state.forget(&from);
-                state.ino_for(&to, false);
-                state.invalidate_children();
+                state.move_inode(&from, &to);
                 reply.ok();
             }
             Err(error) => reply.error(errno(&error)),
@@ -1834,6 +1841,7 @@ mod tests {
         vfs.begin_generation().unwrap();
         let mut state = State::new(vfs, None);
         let target_ino = state.ino_for("target.md", false);
+        let source_ino = state.ino_for("target.md.tmp", false);
 
         state.replace_file("target.md.tmp", "target.md").unwrap();
 
@@ -1841,9 +1849,11 @@ mod tests {
             state.entry("target.md").unwrap().content_id,
             ContentId::from_bytes(b"new")
         );
-        assert_eq!(state.ino_for("target.md", false), target_ino);
-        assert!(state.paths.contains_key(&target_ino));
-        assert_eq!(state.data(target_ino).unwrap(), b"new");
+        assert_ne!(source_ino, target_ino);
+        assert_eq!(state.ino_for("target.md", false), source_ino);
+        assert!(state.paths.contains_key(&source_ino));
+        assert_eq!(state.data(source_ino).unwrap(), b"new");
+        assert!(!state.paths.contains_key(&target_ino));
     }
 
     #[test]
