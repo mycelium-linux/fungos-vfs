@@ -50,6 +50,12 @@ echo "mtime_2=$(stat -c %y "$P")"
 sleep 1.1
 echo "mtime_3=$(stat -c %y "$P")"
 
+echo "--- idle ---"
+T0=$(stat_ticks); R0=$(rchar)
+sleep 2
+T1=$(stat_ticks); R1=$(rchar)
+echo "idle_2s fuse_cpu_ticks=$((T1-T0)) db_rchar_delta=$((R1-R0))"
+
 echo "--- cold/warm traversal ---"
 /usr/bin/time -f 'find_cold elapsed=%e user=%U sys=%S' find "$MNT/artifacts/bulk" -type f -printf '' 2>&1
 /usr/bin/time -f 'find_warm elapsed=%e user=%U sys=%S' find "$MNT/artifacts/bulk" -type f -printf '' 2>&1
