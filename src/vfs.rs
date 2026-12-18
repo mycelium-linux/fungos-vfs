@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    ContentId, normalize_path,
+    ContentDigest, ContentId, normalize_path, sha256_hex,
     store::{ContentStore, default_data_dir},
 };
 
@@ -1061,6 +1061,21 @@ impl Vfs {
         // three lines up.
         self.db
             .execute_batch("CREATE INDEX IF NOT EXISTS sync_queue_store ON sync_queue(store);")?;
+        // Algorithm-aware lookup index over content the namespace already
+        // names. BLAKE3 is the identity; SHA-256 is a secondary digest filled
+        // lazily from verified blobs so either digest can resolve to the same
+        // authorized path.
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS content_digests(
+               content_id TEXT NOT NULL,
+               algorithm TEXT NOT NULL,
+               digest TEXT NOT NULL,
+               PRIMARY KEY(content_id, algorithm)
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS content_digests_lookup
+               ON content_digests(algorithm, digest);
+             CREATE INDEX IF NOT EXISTS files_content_id ON files(content_id);",
+        )?;
         // Executability arrived after the first roots were written. A root that
         // predates it reads every file as a plain, non-executable file rather
         // than guessing from the bytes.
@@ -1397,6 +1412,91 @@ impl Vfs {
             )
             .optional()
             .map_err(VfsError::from)
+    }
+
+    /// Index SHA-256 for every current content id that does not have one yet.
+    ///
+    /// Lazy so an existing root pays only when a caller actually asks by
+    /// SHA-256. Placeholders whose bytes are not local stay unindexed and are
+    /// retried after hydration, never guessed from a namespace name.
+    fn ensure_digest_index(&mut self) -> Result<(), VfsError> {
+        let ids = {
+            let mut statement = self.db.prepare(
+                "SELECT DISTINCT content_id FROM files
+                 WHERE content_id NOT IN (SELECT content_id FROM content_digests)
+                 ORDER BY content_id",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for id in ids {
+            let content_id = ContentId(id);
+            let Ok(bytes) = self.blobs.get(&content_id) else {
+                continue;
+            };
+            self.db.execute(
+                "INSERT OR REPLACE INTO content_digests(content_id,algorithm,digest)
+                 VALUES(?1,'sha256',?2)",
+                params![content_id.to_string(), sha256_hex(&bytes)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Resolve BLAKE3 or SHA-256 to the first authorized namespace entry that
+    /// holds those bytes. This is a lookup, not an authority escalation: only
+    /// paths in this root's namespace answer.
+    pub fn resolve_digest(&mut self, value: &str) -> Result<Option<FileEntry>, VfsError> {
+        let digest = ContentDigest::parse(value)?;
+        if let Some(content_id) = digest.content_id() {
+            return self.find_by_content(&content_id);
+        }
+        self.ensure_digest_index()?;
+        self.db
+            .query_row(
+                "SELECT f.path,f.content_id,f.size,f.media_type,f.version,f.hydration,f.pinned,f.updated_at_ms,f.mode
+                 FROM files f JOIN content_digests d ON d.content_id=f.content_id
+                 WHERE d.algorithm=?1 AND d.digest=?2 LIMIT 1",
+                params![digest.algorithm.as_str(), digest.hex],
+                row_to_entry,
+            )
+            .optional()
+            .map_err(VfsError::from)
+    }
+
+    /// Bounded lookup by digest or path substring. Digest queries resolve to
+    /// every authorized path naming those bytes; text queries return path
+    /// matches in stable order without emitting the whole namespace.
+    pub fn find(&mut self, query: &str, limit: usize) -> Result<Vec<FileEntry>, VfsError> {
+        let limit = limit.max(1) as i64;
+        if let Ok(digest) = ContentDigest::parse(query) {
+            if let Some(content_id) = digest.content_id() {
+                let mut statement = self.db.prepare(
+                    "SELECT path,content_id,size,media_type,version,hydration,pinned,updated_at_ms,mode
+                     FROM files WHERE content_id=?1 ORDER BY path LIMIT ?2",
+                )?;
+                let rows =
+                    statement.query_map(params![content_id.to_string(), limit], row_to_entry)?;
+                return rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from);
+            }
+            self.ensure_digest_index()?;
+            let mut statement = self.db.prepare(
+                "SELECT f.path,f.content_id,f.size,f.media_type,f.version,f.hydration,f.pinned,f.updated_at_ms,f.mode
+                 FROM files f JOIN content_digests d ON d.content_id=f.content_id
+                 WHERE d.algorithm=?1 AND d.digest=?2 ORDER BY f.path LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![digest.algorithm.as_str(), digest.hex, limit],
+                row_to_entry,
+            )?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from);
+        }
+        let mut statement = self.db.prepare(
+            "SELECT path,content_id,size,media_type,version,hydration,pinned,updated_at_ms,mode
+             FROM files WHERE instr(lower(path), lower(?1)) > 0 ORDER BY path LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![query, limit], row_to_entry)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
     }
 
     pub fn list(&self, prefix: &str) -> Result<Vec<FileEntry>, VfsError> {
@@ -3815,6 +3915,43 @@ mod tests {
         let mut b = Vfs::open_with(temp.path().join("b"), NodeRole::Full, Some(&cas)).unwrap();
         assert_eq!(b.get("b.txt").unwrap(), b"b-owned");
         assert_eq!(a.get("a.txt").unwrap(), b"a-owned");
+    }
+
+    #[test]
+    fn resolves_blake3_and_sha256_to_the_same_authorized_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let cas = temp.path().join("cas");
+        let bytes = b"physical TV screenshot fixture\n";
+        let mut vfs = Vfs::open_with(&root, NodeRole::Full, Some(&cas)).unwrap();
+        let entry = vfs
+            .put("artifacts/tv.png", bytes, "image/png", Expect::Any)
+            .unwrap();
+        let sha = sha256_hex(bytes);
+        assert_eq!(
+            vfs.resolve_digest(&entry.content_id.to_string())
+                .unwrap()
+                .unwrap()
+                .path,
+            "artifacts/tv.png"
+        );
+        for query in [sha.clone(), format!("sha256:{sha}")] {
+            let resolved = vfs.resolve_digest(&query).unwrap().unwrap();
+            assert_eq!(resolved.path, "artifacts/tv.png");
+            assert_eq!(resolved.content_id, entry.content_id);
+        }
+        assert!(vfs.resolve_digest(&"0".repeat(64)).unwrap().is_none());
+        assert_eq!(vfs.find(&sha, 10).unwrap().len(), 1);
+        assert_eq!(vfs.find("tv.png", 10).unwrap().len(), 1);
+
+        // A later open lazily indexes existing bytes rather than depending on
+        // an index written when the file was first put.
+        drop(vfs);
+        let mut reopened = Vfs::open_with(&root, NodeRole::Full, Some(&cas)).unwrap();
+        assert_eq!(
+            reopened.resolve_digest(&sha).unwrap().unwrap().content_id,
+            entry.content_id
+        );
     }
 
     /// A root still holding a legacy store is registered like any other, so its

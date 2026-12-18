@@ -79,6 +79,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Resolve a BLAKE3 content id or SHA-256 digest to an authorized path in
+    /// this root. Bare 64-hex input is treated as SHA-256.
+    Resolve {
+        digest: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bounded lookup by digest or path substring without listing the whole root.
+    Find {
+        query: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     History {
         path: String,
         #[arg(long)]
@@ -577,6 +592,29 @@ fn run() -> anyhow::Result<()> {
                     entry.pinned,
                     entry.content_id
                 );
+            }
+        }
+        Command::Resolve { digest, json } => {
+            let entry = vfs
+                .resolve_digest(&digest)?
+                .ok_or_else(|| anyhow::anyhow!("not found: {digest}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("{}", entry.path);
+            }
+        }
+        Command::Find { query, limit, json } => {
+            let entries = vfs.find(&query, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                for entry in entries {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        entry.path, entry.size, entry.version, entry.content_id
+                    );
+                }
             }
         }
         Command::History { path, json } => {

@@ -47,7 +47,7 @@ pub use bus::{
 pub use carry::{CARRY_REF, Carried, ensure_commit as ensure_carried_commit};
 pub use cid::{CODEC_DAG_CBOR, CODEC_RAW, cid_bytes, cid_string, content_id_to_cid};
 pub use comments::{CommentFile, comments_key as doc_comments_key};
-pub use content::ContentId;
+pub use content::{ContentDigest, ContentId, DigestAlgorithm, sha256_hex};
 pub use crdt::{Applied, Block, BlockId, Doc, Op, match_blocks, split_blocks};
 pub use doc::{
     DocFile, Reconciled, load as load_doc, ops_key as doc_ops_key, snapshot_key as doc_snapshot_key,
