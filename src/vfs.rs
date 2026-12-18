@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
+    fs as std_fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -10,7 +11,7 @@ use thiserror::Error;
 
 use crate::{
     ContentId, normalize_path,
-    store::{ContentStore, default_data_dir},
+    store::{ContentStore, INCOMING, default_data_dir},
 };
 
 #[derive(Debug, Error)]
@@ -48,6 +49,21 @@ pub enum VfsError {
     SnapshotRefused { pending: usize },
     #[error("node is a pull-through cache; writes are disabled")]
     ReadOnly,
+    /// The byte budget cannot be met without evicting protected content.
+    #[error(
+        "storage backpressure: used {used} + requested {requested} exceeds {limit} bytes          (low watermark {low}, reserved {reserved}): {detail}"
+    )]
+    StorageBackpressure {
+        used: u64,
+        requested: u64,
+        limit: u64,
+        low: u64,
+        reserved: u64,
+        detail: String,
+    },
+    /// Scale-down drain prerequisites are not satisfied.
+    #[error("retirement refused: {detail}")]
+    RetirementRefused { detail: String },
     #[error("access denied for {resource}: {reason}")]
     AccessDenied { resource: String, reason: String },
     /// Deployment configuration is missing or unusable. Distinct from
@@ -131,6 +147,197 @@ pub struct Lease {
     pub path: String,
     pub owner: String,
     pub expires_at_ms: i64,
+}
+
+/// Default recent-write grace for CLI/dry-run collection: 24 hours.
+pub const DEFAULT_GC_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgeBucket {
+    pub label: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SizeBucket {
+    pub label: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RootAccounting {
+    pub root: String,
+    pub registered: bool,
+    pub files: usize,
+    pub files_bytes: u64,
+    pub present_files: usize,
+    pub placeholder_files: usize,
+    pub pinned_files: usize,
+    pub versions: usize,
+    pub versions_bytes: u64,
+    pub cache_entries: usize,
+    pub cache_bytes: u64,
+    pub cache_pinned: usize,
+    pub worktree_overrides: usize,
+    pub worktree_overrides_bytes: u64,
+    pub worktree_journal: usize,
+    pub worktree_journal_bytes: u64,
+    pub leases: usize,
+    pub active_leases: usize,
+    pub reachable_content_ids: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReachabilityProof {
+    pub registered_roots: usize,
+    pub roots_read: usize,
+    pub roots_missing: usize,
+    pub files_ids: usize,
+    pub versions_ids: usize,
+    pub exports_ids: usize,
+    pub cache_ids: usize,
+    pub worktree_override_ids: usize,
+    pub worktree_journal_ids: usize,
+    pub reachable_ids: usize,
+    pub entries_included: bool,
+    pub versions_included: bool,
+    pub exports_included: bool,
+    pub cache_included: bool,
+    pub worktree_overrides_included: bool,
+    pub worktree_journal_included: bool,
+    pub leases_included: bool,
+    pub pins_included: bool,
+    pub recent_grace_ms: u64,
+    pub pinned_files: usize,
+    pub pinned_cache: usize,
+    pub leases: usize,
+    pub active_leases: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GcCandidate {
+    pub content_id: String,
+    pub bytes: u64,
+    pub allocated_bytes: u64,
+    pub logical_bytes: u64,
+    pub modified_ms: i64,
+    pub age_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CasStats {
+    pub generated_at_ms: i64,
+    pub cas_dir: String,
+    pub grace_ms: u64,
+    pub object_count: usize,
+    pub manifest_object_count: usize,
+    pub chunk_count: usize,
+    pub physical_object_bytes: u64,
+    pub physical_object_allocated_bytes: u64,
+    pub physical_chunk_bytes: u64,
+    pub physical_chunk_allocated_bytes: u64,
+    pub physical_bytes: u64,
+    pub physical_allocated_bytes: u64,
+    pub incoming_files: usize,
+    pub incoming_bytes: u64,
+    pub logical_current_bytes: u64,
+    pub logical_history_bytes: u64,
+    pub unique_reachable_object_count: usize,
+    pub unique_reachable_logical_bytes: u64,
+    pub unique_reachable_physical_bytes: u64,
+    pub reachable_chunk_count: usize,
+    pub reachable_chunk_bytes: u64,
+    pub orphan_object_count: usize,
+    pub orphan_object_bytes: u64,
+    pub orphan_chunk_count: usize,
+    pub orphan_chunk_bytes: u64,
+    pub prunable_object_count: usize,
+    pub prunable_object_bytes: u64,
+    pub prunable_chunk_count: usize,
+    pub prunable_chunk_bytes: u64,
+    pub recent_protected_object_count: usize,
+    pub recent_protected_object_bytes: u64,
+    pub recent_protected_chunk_count: usize,
+    pub recent_protected_chunk_bytes: u64,
+    pub missing_object_ids: usize,
+    pub missing_object_ids_sample: Vec<String>,
+    pub dedupe_ratio_current: f64,
+    pub dedupe_ratio_all_references: f64,
+    pub orphan_age_buckets: Vec<AgeBucket>,
+    pub orphan_chunk_age_buckets: Vec<AgeBucket>,
+    pub orphan_size_buckets: Vec<SizeBucket>,
+    pub largest_orphans: Vec<GcCandidate>,
+    pub orphan_objects: Vec<GcCandidate>,
+    pub orphan_chunks: Vec<GcCandidate>,
+    pub reachability: ReachabilityProof,
+    pub roots: Vec<RootAccounting>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GcOptions {
+    pub dry_run: bool,
+    pub grace_ms: u64,
+    pub write_receipt: bool,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            grace_ms: DEFAULT_GC_GRACE_MS,
+            write_receipt: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ReadbackReport {
+    pub checked: usize,
+    pub ok: usize,
+    pub failed: usize,
+    pub failures: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GcReport {
+    pub generated_at_ms: i64,
+    pub dry_run: bool,
+    pub grace_ms: u64,
+    pub cas_dir: String,
+    pub physical_before_bytes: u64,
+    pub physical_before_allocated_bytes: u64,
+    pub physical_after_bytes: Option<u64>,
+    pub physical_after_allocated_bytes: Option<u64>,
+    pub object_count_before: usize,
+    pub chunk_count_before: usize,
+    pub reachable_object_count: usize,
+    pub reachable_object_bytes: u64,
+    pub reachable_chunk_count: usize,
+    pub reachable_chunk_bytes: u64,
+    pub orphan_object_count: usize,
+    pub orphan_object_bytes: u64,
+    pub orphan_chunk_count: usize,
+    pub orphan_chunk_bytes: u64,
+    pub candidate_object_count: usize,
+    pub candidate_object_bytes: u64,
+    pub candidate_chunk_count: usize,
+    pub candidate_chunk_bytes: u64,
+    pub recent_protected_object_count: usize,
+    pub recent_protected_object_bytes: u64,
+    pub recent_protected_chunk_count: usize,
+    pub recent_protected_chunk_bytes: u64,
+    pub candidate_objects: Vec<GcCandidate>,
+    pub candidate_chunks: Vec<GcCandidate>,
+    pub removed_objects: usize,
+    pub removed_chunks: usize,
+    pub reclaimed_bytes: u64,
+    pub reclaimed_allocated_bytes: u64,
+    pub reachability: ReachabilityProof,
+    pub roots: Vec<RootAccounting>,
+    pub readback: ReadbackReport,
+    pub receipt_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,19 +602,98 @@ mod writer_tests {
     }
 }
 
+/// A fail-closed answer to "may this node retire/scale down now?".
+///
+/// The drain owner must still flush the VFS and Records outboxes and withdraw
+/// its lease. This report gives it the exact local evidence: the sync watermark,
+/// remaining outbox rows, active leases, unresolved divergences, and any present
+/// content without an independent verified durable receipt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetirementReadiness {
+    pub can_retire: bool,
+    pub pending_ops: usize,
+    pub active_leases: usize,
+    pub divergences: usize,
+    pub held_bytes: u64,
+    pub watermark: crate::SyncCursor,
+    pub unprotected_present: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LodPolicy {
+    /// Legacy cache-class ceiling, retained for callers that only set this.
     pub max_cache_bytes: u64,
     pub evict_after_write: bool,
+    /// Start reclaiming above this many tracked bytes.
+    pub high_watermark_bytes: u64,
+    /// Reclaim down to this many tracked bytes.
+    pub low_watermark_bytes: u64,
+    /// Headroom reserved for unsynced writes; eviction must not consume it.
+    pub reserved_dirty_bytes: u64,
+    /// Headroom reserved for streamed staging and interrupted transfers.
+    pub reserved_staging_bytes: u64,
+    /// Objects used more recently than this are kept even under pressure.
+    pub keep_recent_ms: i64,
 }
 
 impl Default for LodPolicy {
     fn default() -> Self {
+        let high = 8 * 1024 * 1024 * 1024;
         Self {
-            max_cache_bytes: 8 * 1024 * 1024 * 1024,
+            max_cache_bytes: high,
             evict_after_write: false,
+            high_watermark_bytes: high,
+            low_watermark_bytes: 6 * 1024 * 1024 * 1024,
+            reserved_dirty_bytes: 64 * 1024 * 1024,
+            reserved_staging_bytes: 64 * 1024 * 1024,
+            keep_recent_ms: 5 * 60 * 1000,
         }
     }
+}
+
+impl LodPolicy {
+    /// Per-node policy from the environment. Explicit zero means zero.
+    pub fn from_environment() -> Self {
+        let mut policy = Self::default();
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_MAX_BYTES") {
+            policy.max_cache_bytes = value;
+            policy.high_watermark_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_HIGH_BYTES") {
+            policy.high_watermark_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_LOW_BYTES") {
+            policy.low_watermark_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_RESERVED_DIRTY_BYTES") {
+            policy.reserved_dirty_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_RESERVED_STAGING_BYTES") {
+            policy.reserved_staging_bytes = value;
+        }
+        if let Some(value) = env_u64("FUNGOS_VFS_STORAGE_KEEP_RECENT_MS") {
+            policy.keep_recent_ms = i64::try_from(value).unwrap_or(i64::MAX);
+        }
+        policy.high_watermark_bytes = policy.high_watermark_bytes.max(policy.low_watermark_bytes);
+        policy
+    }
+
+    #[must_use]
+    pub fn high(&self) -> u64 {
+        self.high_watermark_bytes.max(self.max_cache_bytes)
+    }
+
+    #[must_use]
+    pub fn low(&self) -> u64 {
+        self.low_watermark_bytes.min(self.high())
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 /// The identity and clock reading stamped on one write.
@@ -606,6 +892,7 @@ pub struct Vfs {
     /// changes when that mapping can change, so a stale handle is refused
     /// instead of resolved against whatever took the inode's place.
     generation: u64,
+    storage_policy: LodPolicy,
 }
 
 impl Vfs {
@@ -656,6 +943,7 @@ impl Vfs {
             store: String::new(),
             namespace,
             generation: 0,
+            storage_policy: LodPolicy::from_environment(),
         };
         let mut vfs = vfs;
         vfs.migrate()?;
@@ -685,6 +973,234 @@ impl Vfs {
     pub fn role(&self) -> NodeRole {
         self.role
     }
+
+    /// The per-node storage policy, including watermarks and reservations.
+    #[must_use]
+    pub fn storage_policy(&self) -> LodPolicy {
+        self.storage_policy
+    }
+
+    /// Replace the policy for this process and this root. The next write or
+    /// hydration enforces it; no bytes are touched here.
+    pub fn set_storage_policy(&mut self, policy: LodPolicy) {
+        self.storage_policy = policy;
+    }
+
+    /// Unique bytes this root currently claims in the shared store.
+    ///
+    /// A content id named by both a namespace entry and a cache entry is one
+    /// object, so the union counts it once. Metadata placeholders claim no
+    /// bytes and are not counted.
+    pub fn held_bytes(&self) -> Result<u64, VfsError> {
+        let bytes: i64 = self.db.query_row(
+            "WITH held(content_id,size) AS (
+               SELECT content_id,size FROM files WHERE hydration='present'
+               UNION
+               SELECT content_id,size FROM cache
+             ) SELECT COALESCE(SUM(size),0) FROM held",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// Evict clean, independently durable content until tracked bytes fit.
+    ///
+    /// Dirty writes, active leases, pins, and content without a current
+    /// independent verified receipt are never victims. Recent objects are kept
+    /// by `keep_recent_ms`. If those protections make the target unreachable,
+    /// this returns [`VfsError::StorageBackpressure`] and changes nothing else.
+    pub fn evict_budget_to(&self, target: u64) -> Result<usize, VfsError> {
+        let policy = self.storage_policy;
+        let mut evicted = 0usize;
+        loop {
+            let total = self.held_bytes()?;
+            if total <= target {
+                return Ok(evicted);
+            }
+            let now = now_ms();
+            let candidates: Vec<(String, String, u64, i64, String)> = {
+                let mut statement = self.db.prepare(
+                    "SELECT kind,content_id,size,used,path FROM (
+                       SELECT 'cache' AS kind,content_id,size,last_used_ms AS used,path
+                         FROM cache WHERE pinned=0
+                       UNION ALL
+                       SELECT 'file' AS kind,f.content_id,f.size,f.updated_at_ms AS used,f.path
+                         FROM files f
+                        WHERE f.hydration='present' AND f.pinned=0
+                          AND NOT EXISTS(SELECT 1 FROM leases l
+                                         WHERE l.path=f.path AND l.expires_at_ms>?1)
+                          AND NOT EXISTS(SELECT 1 FROM sync_queue q
+                                         WHERE q.path=f.path)
+                     ) ORDER BY used, kind, path",
+                )?;
+                let rows = statement.query_map(params![now], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut victim = None;
+            for (kind, content_id, size, used, path) in candidates {
+                if policy.keep_recent_ms > 0 && now.saturating_sub(used) < policy.keep_recent_ms {
+                    continue;
+                }
+                let id = ContentId(content_id.clone());
+                if !self.has_independent_verified_receipt(&id, size)? {
+                    continue;
+                }
+                victim = Some((kind, content_id, path));
+                break;
+            }
+            let Some((kind, content_id, path)) = victim else {
+                return Err(VfsError::StorageBackpressure {
+                    used: total,
+                    requested: 0,
+                    limit: policy.high(),
+                    low: policy.low(),
+                    reserved: policy
+                        .reserved_dirty_bytes
+                        .saturating_add(policy.reserved_staging_bytes),
+                    detail: format!(
+                        "cannot reach {target} bytes without evicting dirty, active, pinned, recent, or last durable content"
+                    ),
+                });
+            };
+            match kind.as_str() {
+                "cache" => {
+                    self.db
+                        .execute("DELETE FROM cache WHERE content_id=?1", params![content_id])?;
+                }
+                "file" => {
+                    // The namespace row and its metadata stay; only the local
+                    // bytes become a placeholder, so swarm rehydration can
+                    // restore the file at the same path.
+                    self.db.execute(
+                        "UPDATE files SET hydration='placeholder' WHERE path=?1",
+                        params![path],
+                    )?;
+                }
+                _ => {}
+            }
+            evicted += 1;
+        }
+    }
+
+    /// Refuse a write or hydration that cannot fit the node's byte policy.
+    ///
+    /// This is the typed backpressure boundary: callers can distinguish a full
+    /// node from a corrupt write or an authorization failure. The operation is
+    /// attempted only after enough clean, durable content has been evicted.
+    pub fn ensure_storage_headroom(&self, requested: u64) -> Result<(), VfsError> {
+        let policy = self.storage_policy;
+        let high = policy.high();
+        if high == 0 {
+            return Ok(());
+        }
+        let reserved = policy
+            .reserved_dirty_bytes
+            .saturating_add(policy.reserved_staging_bytes);
+        let limit = high.saturating_sub(reserved);
+        let used = self.held_bytes()?;
+        if used.saturating_add(requested) <= limit {
+            return Ok(());
+        }
+        let target = policy.low().min(limit).saturating_sub(requested);
+        self.evict_budget_to(target)?;
+        let used = self.held_bytes()?;
+        if used.saturating_add(requested) > limit {
+            return Err(VfsError::StorageBackpressure {
+                used,
+                requested,
+                limit,
+                low: policy.low(),
+                reserved,
+                detail: "no unprotected victim can make room".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Inspect the local prerequisites for retirement without changing state.
+    ///
+    /// This does not claim the Records outbox is flushed: it reports this VFS's
+    /// outbox and watermark so the drain owner can join them to the Records
+    /// watermark. Any pending op, active lease, unresolved divergence, or
+    /// present file without a current independent verified receipt makes the
+    /// answer `can_retire=false` and [`Self::assert_retirement_ready`] refuses.
+    pub fn retirement_readiness(&self) -> Result<RetirementReadiness, VfsError> {
+        let pending_ops = self.pending(usize::MAX)?.len();
+        let now = now_ms();
+        let active_leases: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM leases WHERE expires_at_ms>?1",
+            params![now],
+            |row| row.get(0),
+        )?;
+        let divergences = self.divergences()?.len();
+        let mut unprotected_present = Vec::new();
+        for entry in self.list("")? {
+            if entry.hydration != Hydration::Present {
+                continue;
+            }
+            if !self.has_independent_verified_receipt(&entry.content_id, entry.size)? {
+                unprotected_present.push(entry.path);
+            }
+        }
+        // A pinned cache entry is a promise to keep the artifact even though
+        // it has no namespace path. It needs the same independent receipt;
+        // unpinned cache is disposable by definition.
+        for entry in self.cache_entries()? {
+            if entry.pinned
+                && !self.has_independent_verified_receipt(&entry.content_id, entry.size)?
+            {
+                unprotected_present.push(format!("cache:{}", entry.path));
+            }
+        }
+        let mut reasons = Vec::new();
+        if pending_ops > 0 {
+            reasons.push(format!("{pending_ops} VFS ops still in the outbox"));
+        }
+        if active_leases > 0 {
+            reasons.push(format!("{active_leases} active lease(s)"));
+        }
+        if divergences > 0 {
+            reasons.push(format!("{divergences} unresolved divergence(s)"));
+        }
+        if !unprotected_present.is_empty() {
+            reasons.push(format!(
+                "{} present file(s) lack an independent verified receipt",
+                unprotected_present.len()
+            ));
+        }
+        Ok(RetirementReadiness {
+            can_retire: reasons.is_empty(),
+            pending_ops,
+            active_leases: active_leases as usize,
+            divergences,
+            held_bytes: self.held_bytes()?,
+            watermark: self.sync_cursor()?,
+            unprotected_present,
+            reasons,
+        })
+    }
+
+    /// Refuse retirement unless every local drain prerequisite is satisfied.
+    pub fn assert_retirement_ready(&self) -> Result<RetirementReadiness, VfsError> {
+        let report = self.retirement_readiness()?;
+        if report.can_retire {
+            Ok(report)
+        } else {
+            Err(VfsError::RetirementRefused {
+                detail: report.reasons.join("; "),
+            })
+        }
+    }
+
     /// The logical namespace this root is bound to for authorization.
     pub fn namespace(&self) -> &str {
         &self.namespace
@@ -1174,6 +1690,36 @@ impl Vfs {
         self.put_with_mode(path, bytes, media_type, mode, expect)
     }
 
+    /// Put a revision using content-defined chunks plus a manifest.
+    ///
+    /// Unchanged chunks in the shared CAS are reused, so rewriting a large file
+    /// only adds the chunks that actually changed.
+    pub fn put_chunked(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        media_type: &str,
+        expect: Expect<'_>,
+    ) -> Result<FileEntry, VfsError> {
+        let mode = self
+            .file(path)?
+            .map(|entry| entry.mode)
+            .unwrap_or(DEFAULT_MODE);
+        self.put_with_mode_and_storage(path, bytes, media_type, mode, expect, true)
+    }
+
+    /// Chunked `put`, with permission bits spelled out.
+    pub fn put_chunked_with_mode(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        media_type: &str,
+        mode: u32,
+        expect: Expect<'_>,
+    ) -> Result<FileEntry, VfsError> {
+        self.put_with_mode_and_storage(path, bytes, media_type, mode, expect, true)
+    }
+
     /// `put`, with the permission bits spelled out.
     ///
     /// A caller that materialized a real file — the overlay applying a binary it
@@ -1186,6 +1732,18 @@ impl Vfs {
         media_type: &str,
         mode: u32,
         expect: Expect<'_>,
+    ) -> Result<FileEntry, VfsError> {
+        self.put_with_mode_and_storage(path, bytes, media_type, mode, expect, false)
+    }
+
+    fn put_with_mode_and_storage(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        media_type: &str,
+        mode: u32,
+        expect: Expect<'_>,
+        chunked: bool,
     ) -> Result<FileEntry, VfsError> {
         if self.role == NodeRole::Cache {
             return Err(VfsError::ReadOnly);
@@ -1218,7 +1776,18 @@ impl Vfs {
                 }
             }
         }
-        let content_id = self.blobs.put(bytes)?;
+        let prospective = ContentId::from_bytes(bytes);
+        let additional = if self.blobs.has(&prospective) {
+            0
+        } else {
+            bytes.len() as u64
+        };
+        self.ensure_storage_headroom(additional)?;
+        let content_id = if chunked {
+            self.blobs.put_chunked(bytes)?
+        } else {
+            self.blobs.put(bytes)?
+        };
         let version = self.next_version(&path)?;
         let now = now_ms();
         let stamp = self.stamp()?;
@@ -1310,6 +1879,54 @@ impl Vfs {
         Ok(version as u64)
     }
 
+    /// Existing local object path, if this root's store holds the bytes.
+    #[must_use]
+    pub fn content_path(&self, content_id: &ContentId) -> Option<PathBuf> {
+        self.blobs.object_path(content_id)
+    }
+
+    /// A CID-specific staging path under the shared CAS incoming directory.
+    pub fn staging_path_for(&self, content_id: &ContentId) -> Result<PathBuf, VfsError> {
+        self.blobs.staging_path_for(content_id)
+    }
+
+    /// The shared directory for cross-process hydration locks and slots.
+    #[must_use]
+    pub fn hydration_lock_dir(&self) -> PathBuf {
+        self.blobs.data_dir().join("locks")
+    }
+
+    /// Verify local content without reading the whole object into memory.
+    pub fn verify_content(&self, content_id: &ContentId) -> Result<bool, VfsError> {
+        self.blobs.verify(content_id)
+    }
+
+    /// Publish a fully staged object after streaming verification.
+    ///
+    /// The staged file is hashed by `put_verified_file` before the atomic rename;
+    /// the namespace is only marked present after that succeeds. Callers are
+    /// expected to have admitted the transfer through `ensure_storage_headroom`.
+    pub fn hydrate_staged(
+        &mut self,
+        path: &str,
+        staged: &Path,
+        content_id: &ContentId,
+    ) -> Result<FileEntry, VfsError> {
+        let path = normalize_path(path)?;
+        let entry = self
+            .file(&path)?
+            .ok_or_else(|| VfsError::NotFound(path.clone()))?;
+        if entry.content_id != *content_id {
+            return Err(VfsError::InvalidContentId(content_id.to_string()));
+        }
+        self.blobs.put_verified_file(staged, content_id)?;
+        self.db.execute(
+            "UPDATE files SET hydration='present',updated_at_ms=?2 WHERE path=?1",
+            params![path, now_ms()],
+        )?;
+        self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))
+    }
+
     /// Pull-through cache fill. The bytes must match the registered content id.
     pub fn hydrate(&mut self, path: &str, bytes: &[u8]) -> Result<FileEntry, VfsError> {
         let path = normalize_path(path)?;
@@ -1319,10 +1936,16 @@ impl Vfs {
         if ContentId::from_bytes(bytes) != entry.content_id {
             return Err(VfsError::InvalidContentId(entry.content_id.to_string()));
         }
+        let additional = if self.blobs.has(&entry.content_id) {
+            0
+        } else {
+            bytes.len() as u64
+        };
+        self.ensure_storage_headroom(additional)?;
         self.blobs.put_verified(bytes)?;
         self.db.execute(
-            "UPDATE files SET hydration='present' WHERE path=?1",
-            params![path],
+            "UPDATE files SET hydration='present',updated_at_ms=?2 WHERE path=?1",
+            params![path, now_ms()],
         )?;
         self.file(&path)?.ok_or_else(|| VfsError::NotFound(path))
     }
@@ -1371,7 +1994,12 @@ impl Vfs {
         if entry.hydration == Hydration::Placeholder {
             return Err(VfsError::NotHydrated(entry.content_id.to_string()));
         }
-        self.blobs.get(&entry.content_id)
+        let bytes = self.blobs.get(&entry.content_id)?;
+        let _ = self.db.execute(
+            "UPDATE files SET updated_at_ms=?2 WHERE path=?1",
+            params![entry.path, now_ms()],
+        );
+        Ok(bytes)
     }
 
     pub fn file(&self, path: &str) -> Result<Option<FileEntry>, VfsError> {
@@ -2404,6 +3032,13 @@ impl Vfs {
         if self.role == NodeRole::Cache {
             return Err(VfsError::ReadOnly);
         }
+        let prospective = ContentId::from_bytes(bytes);
+        let additional = if self.blobs.has(&prospective) {
+            0
+        } else {
+            bytes.len() as u64
+        };
+        self.ensure_storage_headroom(additional)?;
         let content_id = self.blobs.put(bytes)?;
         let now = now_ms();
         self.db.execute(
@@ -2556,64 +3191,910 @@ impl Vfs {
 
     /// Collect shared content no root on this machine names any more.
     ///
-    /// The reachable set is machine-wide, because the store is: this root's
-    /// namespace, history, pins and exports, plus the same for every root
-    /// registered with the store. Collecting against one root's namespace would
-    /// delete content every other root points at, which is the shape of data loss
-    /// a shared store makes possible.
-    ///
-    /// A root that no longer exists is stale: its marker is dropped, and the
-    /// content it used to name is nobody's. A root that exists but cannot be read
-    /// is an error rather than a skip — guessing that it names nothing would
-    /// delete content the guess was wrong about.
+    /// Legacy wrapper kept for library callers: equivalent to an immediate apply
+    /// with no recent-write grace. The CLI uses [`Vfs::gc_with_options`] so the
+    /// default path is dry-run first and a grace period protects fresh writes.
     pub fn gc(&self) -> Result<usize, VfsError> {
-        let own = self.canonical_root();
-        let mut reachable = reachable_in(&self.db)?;
-        for root in self.blobs.registered_roots()? {
-            if root == own {
-                continue;
-            }
-            match reachable_at(&root)? {
-                Some(ids) => reachable.extend(ids),
-                None => self.blobs.forget_root(&root)?,
+        let account = self.account_cas(0)?;
+        let removed_objects = self.delete_candidates(&account.candidate_objects)?;
+        let removed_chunks = self.delete_chunk_candidates(&account.candidate_chunks)?;
+        Ok(removed_objects + removed_chunks)
+    }
+
+    /// Machine-wide logical/unique/physical/reachable/orphan accounting.
+    pub fn stats(&self, grace_ms: u64) -> Result<CasStats, VfsError> {
+        let account = self.account_cas(grace_ms)?;
+        let generated_at_ms = account.generated_at_ms;
+        let mut incoming_files = 0usize;
+        let mut incoming_bytes = 0u64;
+        let incoming = self.blobs.data_dir().join(INCOMING);
+        if incoming.is_dir() {
+            if let Ok(entries) = std_fs::read_dir(&incoming) {
+                for entry in entries.flatten() {
+                    if let Ok(metadata) = entry.metadata()
+                        && metadata.is_file()
+                    {
+                        incoming_files += 1;
+                        incoming_bytes = incoming_bytes.saturating_add(metadata.len());
+                    }
+                }
             }
         }
-        let reachable: Vec<ContentId> = reachable.into_iter().collect();
-        self.blobs.gc(reachable.iter())
+        let missing_sample = account
+            .missing_ids
+            .iter()
+            .take(32)
+            .map(ToString::to_string)
+            .collect();
+        let mut all_orphans = account.orphan_objects_all.clone();
+        all_orphans.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.content_id.cmp(&b.content_id)));
+        all_orphans.truncate(20);
+        Ok(CasStats {
+            generated_at_ms,
+            cas_dir: self.blobs.data_dir().display().to_string(),
+            grace_ms,
+            object_count: account.objects.len(),
+            manifest_object_count: account
+                .objects
+                .iter()
+                .filter(|object| object.is_manifest)
+                .count(),
+            chunk_count: account.chunks.len(),
+            physical_object_bytes: account.physical_object_bytes,
+            physical_object_allocated_bytes: account.physical_object_allocated_bytes,
+            physical_chunk_bytes: account.physical_chunk_bytes,
+            physical_chunk_allocated_bytes: account.physical_chunk_allocated_bytes,
+            physical_bytes: account.physical_object_bytes + account.physical_chunk_bytes,
+            physical_allocated_bytes: account.physical_object_allocated_bytes
+                + account.physical_chunk_allocated_bytes,
+            incoming_files,
+            incoming_bytes,
+            logical_current_bytes: account.logical_current_bytes,
+            logical_history_bytes: account.logical_history_bytes,
+            unique_reachable_object_count: account.reachable_object_count,
+            unique_reachable_logical_bytes: account.unique_reachable_logical_bytes,
+            unique_reachable_physical_bytes: account.unique_reachable_physical_bytes,
+            reachable_chunk_count: account.reachable_chunk_count,
+            reachable_chunk_bytes: account.reachable_chunk_bytes,
+            orphan_object_count: account.orphan_objects_all.len(),
+            orphan_object_bytes: account
+                .orphan_objects_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
+            orphan_chunk_count: account.orphan_chunks_all.len(),
+            orphan_chunk_bytes: account
+                .orphan_chunks_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
+            prunable_object_count: account.candidate_objects.len(),
+            prunable_object_bytes: account
+                .candidate_objects
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
+            prunable_chunk_count: account.candidate_chunks.len(),
+            prunable_chunk_bytes: account
+                .candidate_chunks
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
+            recent_protected_object_count: account
+                .orphan_objects_all
+                .len()
+                .saturating_sub(account.candidate_objects.len()),
+            recent_protected_object_bytes: account
+                .orphan_objects_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum::<u64>()
+                .saturating_sub(
+                    account
+                        .candidate_objects
+                        .iter()
+                        .map(|entry| entry.bytes)
+                        .sum::<u64>(),
+                ),
+            recent_protected_chunk_count: account
+                .orphan_chunks_all
+                .len()
+                .saturating_sub(account.candidate_chunks.len()),
+            recent_protected_chunk_bytes: account
+                .orphan_chunks_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum::<u64>()
+                .saturating_sub(
+                    account
+                        .candidate_chunks
+                        .iter()
+                        .map(|entry| entry.bytes)
+                        .sum::<u64>(),
+                ),
+            missing_object_ids: account.missing_ids.len(),
+            missing_object_ids_sample: missing_sample,
+            dedupe_ratio_current: ratio(
+                account.logical_current_bytes,
+                account.current_unique_logical_bytes,
+            ),
+            dedupe_ratio_all_references: ratio(
+                account
+                    .logical_current_bytes
+                    .saturating_add(account.logical_history_bytes),
+                account.unique_reachable_logical_bytes,
+            ),
+            orphan_age_buckets: age_buckets(&account.orphan_objects_all, generated_at_ms),
+            orphan_chunk_age_buckets: age_buckets(&account.orphan_chunks_all, generated_at_ms),
+            orphan_size_buckets: size_buckets(&account.orphan_objects_all),
+            largest_orphans: all_orphans,
+            orphan_objects: account.orphan_objects_all,
+            orphan_chunks: account.orphan_chunks_all,
+            reachability: account.proof,
+            roots: account.roots,
+        })
+    }
+
+    /// Plan and optionally apply garbage collection.
+    ///
+    /// `dry_run` never deletes or mutates anything; it returns the complete
+    /// candidate list plus the safety proof. Apply removes only candidates that
+    /// were unreachable from every registered root (including worktree overlays,
+    /// journal, leases, pins, exports, cache and history) and older than the
+    /// grace period. Receipts are written under `<cas>/receipts/` when requested.
+    pub fn gc_with_options(&self, options: &GcOptions) -> Result<GcReport, VfsError> {
+        let account = self.account_cas(options.grace_ms)?;
+        let before_bytes = account.physical_object_bytes + account.physical_chunk_bytes;
+        let before_allocated =
+            account.physical_object_allocated_bytes + account.physical_chunk_allocated_bytes;
+        let candidate_object_bytes: u64 = account
+            .candidate_objects
+            .iter()
+            .map(|entry| entry.bytes)
+            .sum();
+        let candidate_chunk_bytes: u64 = account
+            .candidate_chunks
+            .iter()
+            .map(|entry| entry.bytes)
+            .sum();
+        let mut report = GcReport {
+            generated_at_ms: account.generated_at_ms,
+            dry_run: options.dry_run,
+            grace_ms: options.grace_ms,
+            cas_dir: self.blobs.data_dir().display().to_string(),
+            physical_before_bytes: before_bytes,
+            physical_before_allocated_bytes: before_allocated,
+            physical_after_bytes: None,
+            physical_after_allocated_bytes: None,
+            object_count_before: account.objects.len(),
+            chunk_count_before: account.chunks.len(),
+            reachable_object_count: account.reachable_object_count,
+            reachable_object_bytes: account.reachable_object_bytes,
+            reachable_chunk_count: account.reachable_chunk_count,
+            reachable_chunk_bytes: account.reachable_chunk_bytes,
+            orphan_object_count: account.orphan_objects_all.len(),
+            orphan_object_bytes: account
+                .orphan_objects_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
+            orphan_chunk_count: account.orphan_chunks_all.len(),
+            orphan_chunk_bytes: account
+                .orphan_chunks_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
+            candidate_object_count: account.candidate_objects.len(),
+            candidate_object_bytes,
+            candidate_chunk_count: account.candidate_chunks.len(),
+            candidate_chunk_bytes,
+            recent_protected_object_count: account
+                .orphan_objects_all
+                .len()
+                .saturating_sub(account.candidate_objects.len()),
+            recent_protected_object_bytes: account
+                .orphan_objects_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum::<u64>()
+                .saturating_sub(candidate_object_bytes),
+            recent_protected_chunk_count: account
+                .orphan_chunks_all
+                .len()
+                .saturating_sub(account.candidate_chunks.len()),
+            recent_protected_chunk_bytes: account
+                .orphan_chunks_all
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum::<u64>()
+                .saturating_sub(candidate_chunk_bytes),
+            candidate_objects: account.candidate_objects.clone(),
+            candidate_chunks: account.candidate_chunks.clone(),
+            removed_objects: 0,
+            removed_chunks: 0,
+            reclaimed_bytes: 0,
+            reclaimed_allocated_bytes: 0,
+            reachability: account.proof.clone(),
+            roots: account.roots.clone(),
+            readback: ReadbackReport::default(),
+            receipt_path: None,
+        };
+        if options.dry_run {
+            return Ok(report);
+        }
+        let mut removed_object_bytes = 0u64;
+        let mut removed_object_allocated = 0u64;
+        for candidate in &account.candidate_objects {
+            let id = ContentId::parse(&candidate.content_id)?;
+            if self.blobs.remove_object(&id)? {
+                report.removed_objects += 1;
+                removed_object_bytes = removed_object_bytes.saturating_add(candidate.bytes);
+                removed_object_allocated =
+                    removed_object_allocated.saturating_add(candidate.allocated_bytes);
+            }
+        }
+        let mut removed_chunk_bytes = 0u64;
+        let mut removed_chunk_allocated = 0u64;
+        for candidate in &account.candidate_chunks {
+            let id = ContentId::parse(&candidate.content_id)?;
+            if self.blobs.remove_chunk(&id)? {
+                report.removed_chunks += 1;
+                removed_chunk_bytes = removed_chunk_bytes.saturating_add(candidate.bytes);
+                removed_chunk_allocated =
+                    removed_chunk_allocated.saturating_add(candidate.allocated_bytes);
+            }
+        }
+        report.reclaimed_bytes = removed_object_bytes.saturating_add(removed_chunk_bytes);
+        report.reclaimed_allocated_bytes =
+            removed_object_allocated.saturating_add(removed_chunk_allocated);
+        let after_objects = self.blobs.object_entries()?;
+        let after_chunks = self.blobs.chunk_entries()?;
+        report.physical_after_bytes = Some(
+            after_objects
+                .iter()
+                .map(|entry| entry.file_bytes)
+                .sum::<u64>()
+                + after_chunks
+                    .iter()
+                    .map(|entry| entry.file_bytes)
+                    .sum::<u64>(),
+        );
+        report.physical_after_allocated_bytes = Some(
+            after_objects
+                .iter()
+                .map(|entry| entry.allocated_bytes)
+                .sum::<u64>()
+                + after_chunks
+                    .iter()
+                    .map(|entry| entry.allocated_bytes)
+                    .sum::<u64>(),
+        );
+        report.readback = self.readback_sample(&account.reachable_ids, &account.objects)?;
+        if options.write_receipt {
+            let receipts = self.blobs.receipts_dir();
+            std_fs::create_dir_all(&receipts)?;
+            let path = receipts.join(format!(
+                "gc-{}-{}.json",
+                report.generated_at_ms,
+                std::process::id()
+            ));
+            report.receipt_path = Some(path.display().to_string());
+            let encoded = serde_json::to_string_pretty(&report)
+                .map_err(|error| VfsError::Config(format!("encode GC receipt: {error}")))?;
+            let temporary = path.with_extension("json.tmp");
+            std_fs::write(&temporary, encoded)?;
+            std_fs::rename(&temporary, &path)?;
+        }
+        Ok(report)
+    }
+
+    fn readback_sample(
+        &self,
+        reachable: &BTreeSet<ContentId>,
+        objects: &[crate::store::ObjectEntry],
+    ) -> Result<ReadbackReport, VfsError> {
+        let mut report = ReadbackReport::default();
+        let present: Vec<&crate::store::ObjectEntry> = objects
+            .iter()
+            .filter(|entry| reachable.contains(&entry.content_id))
+            .collect();
+        if present.is_empty() {
+            return Ok(report);
+        }
+        let small: Vec<&crate::store::ObjectEntry> = present
+            .iter()
+            .copied()
+            .filter(|entry| entry.file_bytes <= 8 * 1024 * 1024)
+            .collect();
+        let pool: Vec<&crate::store::ObjectEntry> = if small.is_empty() {
+            present.clone()
+        } else {
+            small
+        };
+        let limit = pool.len().min(32);
+        let stride = (pool.len() / limit).max(1);
+        for index in 0..limit {
+            let entry = pool[(index * stride) % pool.len()];
+            report.checked += 1;
+            match self.blobs.verify(&entry.content_id) {
+                Ok(true) => report.ok += 1,
+                Ok(false) => {
+                    report.failed += 1;
+                    report.failures.push(format!(
+                        "{}: content_id verification failed",
+                        entry.content_id
+                    ));
+                }
+                Err(error) => {
+                    report.failed += 1;
+                    report
+                        .failures
+                        .push(format!("{}: {error}", entry.content_id));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn delete_candidates(&self, candidates: &[GcCandidate]) -> Result<usize, VfsError> {
+        let mut removed = 0usize;
+        for candidate in candidates {
+            let id = ContentId::parse(&candidate.content_id)?;
+            if self.blobs.remove_object(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn delete_chunk_candidates(&self, candidates: &[GcCandidate]) -> Result<usize, VfsError> {
+        let mut removed = 0usize;
+        for candidate in candidates {
+            let id = ContentId::parse(&candidate.content_id)?;
+            if self.blobs.remove_chunk(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn account_cas(&self, grace_ms: u64) -> Result<AccountComputation, VfsError> {
+        let generated_at_ms = now_ms();
+        let registered = self.blobs.registered_roots()?;
+        let registered_set: BTreeSet<PathBuf> = registered.iter().cloned().collect();
+        let mut root_paths: BTreeSet<PathBuf> = registered_set.clone();
+        let own = self.canonical_root();
+        root_paths.insert(own);
+
+        let mut files_union = BTreeSet::new();
+        let mut versions_union = BTreeSet::new();
+        let mut exports_union = BTreeSet::new();
+        let mut cache_union = BTreeSet::new();
+        let mut overrides_union = BTreeSet::new();
+        let mut journal_union = BTreeSet::new();
+        let mut roots_missing = 0usize;
+        let mut roots_read = 0usize;
+        let mut roots = Vec::new();
+        let mut pinned_files = 0usize;
+        let mut pinned_cache = 0usize;
+        let mut leases_total = 0usize;
+        let mut active_leases_total = 0usize;
+        let mut logical_current_bytes = 0u64;
+        let mut logical_history_bytes = 0u64;
+        let now = generated_at_ms;
+
+        for root in root_paths {
+            if !root.is_dir() {
+                roots_missing += 1;
+                continue;
+            }
+            let db_path = StateLayout::new(&root).db_path();
+            if !db_path.is_file() {
+                roots_missing += 1;
+                continue;
+            }
+            let snapshot = root_snapshot(&root, &db_path, now, registered_set.contains(&root))?;
+            roots_read += 1;
+            logical_current_bytes =
+                logical_current_bytes.saturating_add(snapshot.accounting.files_bytes);
+            logical_history_bytes =
+                logical_history_bytes.saturating_add(snapshot.accounting.versions_bytes);
+            pinned_files += snapshot.accounting.pinned_files;
+            pinned_cache += snapshot.accounting.cache_pinned;
+            leases_total += snapshot.accounting.leases;
+            active_leases_total += snapshot.accounting.active_leases;
+            files_union.extend(snapshot.files);
+            versions_union.extend(snapshot.versions);
+            exports_union.extend(snapshot.exports);
+            cache_union.extend(snapshot.cache);
+            overrides_union.extend(snapshot.overrides);
+            journal_union.extend(snapshot.journal);
+            roots.push(snapshot.accounting);
+        }
+        roots.sort_by(|a, b| b.files_bytes.cmp(&a.files_bytes).then(a.root.cmp(&b.root)));
+
+        let mut reachable_ids = BTreeSet::new();
+        reachable_ids.extend(files_union.iter().cloned());
+        reachable_ids.extend(versions_union.iter().cloned());
+        reachable_ids.extend(exports_union.iter().cloned());
+        reachable_ids.extend(cache_union.iter().cloned());
+        reachable_ids.extend(overrides_union.iter().cloned());
+        reachable_ids.extend(journal_union.iter().cloned());
+
+        let proof = ReachabilityProof {
+            registered_roots: registered.len(),
+            roots_read,
+            roots_missing,
+            files_ids: files_union.len(),
+            versions_ids: versions_union.len(),
+            exports_ids: exports_union.len(),
+            cache_ids: cache_union.len(),
+            worktree_override_ids: overrides_union.len(),
+            worktree_journal_ids: journal_union.len(),
+            reachable_ids: reachable_ids.len(),
+            entries_included: true,
+            versions_included: true,
+            exports_included: true,
+            cache_included: true,
+            worktree_overrides_included: true,
+            worktree_journal_included: true,
+            leases_included: true,
+            pins_included: true,
+            recent_grace_ms: grace_ms,
+            pinned_files,
+            pinned_cache,
+            leases: leases_total,
+            active_leases: active_leases_total,
+        };
+
+        let objects = self.blobs.object_entries()?;
+        let chunks = self.blobs.chunk_entries()?;
+        let object_map: HashMap<ContentId, &crate::store::ObjectEntry> = objects
+            .iter()
+            .map(|entry| (entry.content_id.clone(), entry))
+            .collect();
+        let object_ids: BTreeSet<ContentId> = object_map.keys().cloned().collect();
+        let missing_ids: BTreeSet<ContentId> =
+            reachable_ids.difference(&object_ids).cloned().collect();
+
+        let physical_object_bytes: u64 = objects.iter().map(|entry| entry.file_bytes).sum();
+        let physical_object_allocated_bytes: u64 =
+            objects.iter().map(|entry| entry.allocated_bytes).sum();
+        let physical_chunk_bytes: u64 = chunks.iter().map(|entry| entry.file_bytes).sum();
+        let physical_chunk_allocated_bytes: u64 =
+            chunks.iter().map(|entry| entry.allocated_bytes).sum();
+        let chunk_map: HashMap<ContentId, &crate::store::ChunkEntry> = chunks
+            .iter()
+            .map(|entry| (entry.content_id.clone(), entry))
+            .collect();
+
+        let mut reachable_chunk_ids = BTreeSet::new();
+        let mut unique_reachable_logical_bytes = 0u64;
+        let mut reachable_object_count = 0usize;
+        let mut reachable_object_bytes = 0u64;
+        for id in &reachable_ids {
+            let Some(entry) = object_map.get(id) else {
+                continue;
+            };
+            reachable_object_count += 1;
+            reachable_object_bytes = reachable_object_bytes.saturating_add(entry.file_bytes);
+            unique_reachable_logical_bytes =
+                unique_reachable_logical_bytes.saturating_add(entry.logical_bytes);
+            if entry.is_manifest {
+                if let Some(manifest) = self.blobs.manifest_for(id)? {
+                    for part in manifest.chunks {
+                        reachable_chunk_ids.insert(ContentId::parse(&part.id)?);
+                    }
+                }
+            }
+        }
+        let reachable_chunk_count = reachable_chunk_ids
+            .iter()
+            .filter(|id| chunk_map.contains_key(*id))
+            .count();
+        let reachable_chunk_bytes: u64 = reachable_chunk_ids
+            .iter()
+            .filter_map(|id| chunk_map.get(id))
+            .map(|entry| entry.file_bytes)
+            .sum();
+
+        let current_ids: BTreeSet<ContentId> = files_union.clone();
+        let current_unique_logical_bytes: u64 = current_ids
+            .iter()
+            .filter_map(|id| object_map.get(id))
+            .map(|entry| entry.logical_bytes)
+            .sum();
+
+        let mut orphan_objects_all = Vec::new();
+        let mut candidate_objects = Vec::new();
+        let mut recent_orphan_object_ids = BTreeSet::new();
+        for entry in &objects {
+            if reachable_ids.contains(&entry.content_id) {
+                continue;
+            }
+            let age_ms = now.saturating_sub(entry.modified_ms);
+            let candidate = GcCandidate {
+                content_id: entry.content_id.to_string(),
+                bytes: entry.file_bytes,
+                allocated_bytes: entry.allocated_bytes,
+                logical_bytes: entry.logical_bytes,
+                modified_ms: entry.modified_ms,
+                age_ms,
+            };
+            orphan_objects_all.push(candidate.clone());
+            if age_ms >= i64::try_from(grace_ms).unwrap_or(i64::MAX) {
+                candidate_objects.push(candidate);
+            } else {
+                recent_orphan_object_ids.insert(entry.content_id.clone());
+            }
+        }
+
+        let mut non_candidate_object_ids = reachable_ids.clone();
+        non_candidate_object_ids.extend(recent_orphan_object_ids);
+        let mut protected_chunks = reachable_chunk_ids.clone();
+        for id in &non_candidate_object_ids {
+            let Some(entry) = object_map.get(id) else {
+                continue;
+            };
+            if !entry.is_manifest {
+                continue;
+            }
+            if let Some(manifest) = self.blobs.manifest_for(id)? {
+                for part in manifest.chunks {
+                    protected_chunks.insert(ContentId::parse(&part.id)?);
+                }
+            }
+        }
+
+        let mut orphan_chunks_all = Vec::new();
+        let mut candidate_chunks = Vec::new();
+        for entry in &chunks {
+            if reachable_chunk_ids.contains(&entry.content_id) {
+                continue;
+            }
+            let age_ms = now.saturating_sub(entry.modified_ms);
+            let candidate = GcCandidate {
+                content_id: entry.content_id.to_string(),
+                bytes: entry.file_bytes,
+                allocated_bytes: entry.allocated_bytes,
+                logical_bytes: entry.file_bytes,
+                modified_ms: entry.modified_ms,
+                age_ms,
+            };
+            orphan_chunks_all.push(candidate.clone());
+            if !protected_chunks.contains(&entry.content_id)
+                && age_ms >= i64::try_from(grace_ms).unwrap_or(i64::MAX)
+            {
+                candidate_chunks.push(candidate);
+            }
+        }
+
+        Ok(AccountComputation {
+            generated_at_ms,
+            roots,
+            proof,
+            reachable_ids,
+            objects,
+            chunks,
+            physical_object_bytes,
+            physical_object_allocated_bytes,
+            physical_chunk_bytes,
+            physical_chunk_allocated_bytes,
+            logical_current_bytes,
+            logical_history_bytes,
+            unique_reachable_logical_bytes,
+            unique_reachable_physical_bytes: reachable_object_bytes
+                .saturating_add(reachable_chunk_bytes),
+            current_unique_logical_bytes,
+            reachable_object_count,
+            reachable_object_bytes,
+            reachable_chunk_count,
+            reachable_chunk_bytes,
+            orphan_objects_all,
+            orphan_chunks_all,
+            candidate_objects,
+            candidate_chunks,
+            missing_ids,
+        })
     }
 }
 
+struct RootSnapshot {
+    accounting: RootAccounting,
+    files: BTreeSet<ContentId>,
+    versions: BTreeSet<ContentId>,
+    exports: BTreeSet<ContentId>,
+    cache: BTreeSet<ContentId>,
+    overrides: BTreeSet<ContentId>,
+    journal: BTreeSet<ContentId>,
+}
+
+struct AccountComputation {
+    generated_at_ms: i64,
+    roots: Vec<RootAccounting>,
+    proof: ReachabilityProof,
+    reachable_ids: BTreeSet<ContentId>,
+    objects: Vec<crate::store::ObjectEntry>,
+    chunks: Vec<crate::store::ChunkEntry>,
+    physical_object_bytes: u64,
+    physical_object_allocated_bytes: u64,
+    physical_chunk_bytes: u64,
+    physical_chunk_allocated_bytes: u64,
+    logical_current_bytes: u64,
+    logical_history_bytes: u64,
+    unique_reachable_logical_bytes: u64,
+    unique_reachable_physical_bytes: u64,
+    current_unique_logical_bytes: u64,
+    reachable_object_count: usize,
+    reachable_object_bytes: u64,
+    reachable_chunk_count: usize,
+    reachable_chunk_bytes: u64,
+    orphan_objects_all: Vec<GcCandidate>,
+    orphan_chunks_all: Vec<GcCandidate>,
+    candidate_objects: Vec<GcCandidate>,
+    candidate_chunks: Vec<GcCandidate>,
+    missing_ids: BTreeSet<ContentId>,
+}
+
+fn query_ids(db: &Connection, table: &str, sql: &str) -> Result<BTreeSet<ContentId>, VfsError> {
+    if !table_exists(db, table)? {
+        return Ok(BTreeSet::new());
+    }
+    let mut ids = BTreeSet::new();
+    let mut statement = db.prepare(sql)?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let value = row?;
+        if let Ok(id) = ContentId::parse(&value) {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn count_sum(db: &Connection, sql: &str) -> (usize, u64) {
+    db.query_row(sql, [], |row| {
+        let count: i64 = row.get(0)?;
+        let bytes: i64 = row.get(1)?;
+        Ok((count.max(0) as usize, bytes.max(0) as u64))
+    })
+    .unwrap_or((0, 0))
+}
+
+fn count_only(db: &Connection, sql: &str) -> usize {
+    db.query_row(sql, [], |row| row.get::<_, i64>(0))
+        .map(|value| value.max(0) as usize)
+        .unwrap_or(0)
+}
+
+fn root_snapshot(
+    root: &Path,
+    db_path: &Path,
+    now_ms: i64,
+    registered: bool,
+) -> Result<RootSnapshot, VfsError> {
+    let db = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let files = query_ids(&db, "files", "SELECT content_id FROM files")?;
+    let versions = query_ids(&db, "versions", "SELECT content_id FROM versions")?;
+    let exports = query_ids(&db, "exports", "SELECT content_id FROM exports")?;
+    let cache = query_ids(&db, "cache", "SELECT content_id FROM cache")?;
+    let overrides = query_ids(
+        &db,
+        "worktree_overrides",
+        "SELECT content_id FROM worktree_overrides WHERE content_id IS NOT NULL",
+    )?;
+    let journal = if table_exists(&db, "worktree_journal")? {
+        query_ids(
+            &db,
+            "worktree_journal",
+            "SELECT content_id FROM worktree_journal WHERE content_id IS NOT NULL
+             UNION SELECT base_content_id FROM worktree_journal WHERE base_content_id IS NOT NULL",
+        )?
+    } else {
+        BTreeSet::new()
+    };
+    let (files_n, files_bytes) =
+        count_sum(&db, "SELECT COUNT(*), COALESCE(SUM(size),0) FROM files");
+    let (present_n, _) = count_sum(
+        &db,
+        "SELECT COUNT(*), COALESCE(SUM(size),0) FROM files WHERE hydration='present'",
+    );
+    let (placeholder_n, _) = count_sum(
+        &db,
+        "SELECT COUNT(*), COALESCE(SUM(size),0) FROM files WHERE hydration='placeholder'",
+    );
+    let pinned_files = count_only(&db, "SELECT COUNT(*) FROM files WHERE pinned=1");
+    let (versions_n, versions_bytes) =
+        count_sum(&db, "SELECT COUNT(*), COALESCE(SUM(size),0) FROM versions");
+    let (cache_n, cache_bytes) =
+        count_sum(&db, "SELECT COUNT(*), COALESCE(SUM(size),0) FROM cache");
+    let cache_pinned = count_only(&db, "SELECT COUNT(*) FROM cache WHERE pinned=1");
+    let (overrides_n, overrides_bytes) = count_sum(
+        &db,
+        "SELECT COUNT(*), COALESCE(SUM(size),0) FROM worktree_overrides",
+    );
+    let (journal_n, journal_bytes) = count_sum(
+        &db,
+        "SELECT COUNT(*), COALESCE(SUM(size),0) FROM worktree_journal",
+    );
+    let leases = count_only(&db, "SELECT COUNT(*) FROM leases");
+    let active_leases = db
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE expires_at_ms>?1",
+            params![now_ms],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value.max(0) as usize)
+        .unwrap_or(0);
+    let mut all_ids = BTreeSet::new();
+    for set in [&files, &versions, &exports, &cache, &overrides, &journal] {
+        all_ids.extend(set.iter().cloned());
+    }
+    Ok(RootSnapshot {
+        accounting: RootAccounting {
+            root: root.display().to_string(),
+            registered,
+            files: files_n,
+            files_bytes,
+            present_files: present_n,
+            placeholder_files: placeholder_n,
+            pinned_files,
+            versions: versions_n,
+            versions_bytes,
+            cache_entries: cache_n,
+            cache_bytes,
+            cache_pinned,
+            worktree_overrides: overrides_n,
+            worktree_overrides_bytes: overrides_bytes,
+            worktree_journal: journal_n,
+            worktree_journal_bytes: journal_bytes,
+            leases,
+            active_leases,
+            reachable_content_ids: all_ids.len(),
+        },
+        files,
+        versions,
+        exports,
+        cache,
+        overrides,
+        journal,
+    })
+}
+
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
+fn age_buckets(entries: &[GcCandidate], now_ms: i64) -> Vec<AgeBucket> {
+    let labels = ["<1h", "1-24h", "1-7d", "7-30d", ">30d"];
+    let bounds_ms = [3_600_000i64, 86_400_000, 7 * 86_400_000, 30 * 86_400_000];
+    let mut counts = [0usize; 5];
+    let mut bytes = [0u64; 5];
+    for entry in entries {
+        let age = now_ms.saturating_sub(entry.modified_ms);
+        let index = if age < bounds_ms[0] {
+            0
+        } else if age < bounds_ms[1] {
+            1
+        } else if age < bounds_ms[2] {
+            2
+        } else if age < bounds_ms[3] {
+            3
+        } else {
+            4
+        };
+        counts[index] += 1;
+        bytes[index] = bytes[index].saturating_add(entry.bytes);
+    }
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| AgeBucket {
+            label: (*label).to_string(),
+            count: counts[index],
+            bytes: bytes[index],
+        })
+        .collect()
+}
+
+fn size_buckets(entries: &[GcCandidate]) -> Vec<SizeBucket> {
+    let labels = ["0", "<=1KiB", "<=1MiB", "<=100MiB", "<=1GiB", ">1GiB"];
+    let mut counts = [0usize; 6];
+    let mut bytes = [0u64; 6];
+    for entry in entries {
+        let size = entry.bytes;
+        let index = if size == 0 {
+            0
+        } else if size <= 1024 {
+            1
+        } else if size <= 1024 * 1024 {
+            2
+        } else if size <= 100 * 1024 * 1024 {
+            3
+        } else if size <= 1024 * 1024 * 1024 {
+            4
+        } else {
+            5
+        };
+        counts[index] += 1;
+        bytes[index] = bytes[index].saturating_add(size);
+    }
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| SizeBucket {
+            label: (*label).to_string(),
+            count: counts[index],
+            bytes: bytes[index],
+        })
+        .collect()
+}
+
 /// Content a root's state says must survive collection: what its namespace names
-/// now, what it pinned, what it has ever named, and what it published as an
-/// artifact.
+/// now, what it pinned, what it has ever named, what it published as an artifact,
+/// and what a worktree recording or dirty overlay still points at.
 fn reachable_in(db: &Connection) -> Result<BTreeSet<ContentId>, VfsError> {
     let mut reachable = BTreeSet::new();
     let mut statement = db.prepare(
-        "SELECT content_id FROM files WHERE hydration='present'
-         UNION SELECT content_id FROM files WHERE pinned=1
+        "SELECT content_id FROM files
          UNION SELECT content_id FROM versions",
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     for row in rows {
-        reachable.insert(ContentId(row?));
+        let value = row?;
+        if let Ok(id) = ContentId::parse(&value) {
+            reachable.insert(id);
+        }
     }
-    // A store written before exports existed simply has a smaller reachable set.
     if table_exists(db, "exports")? {
         let mut statement = db.prepare("SELECT content_id FROM exports")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         for row in rows {
-            reachable.insert(ContentId(row?));
+            let value = row?;
+            if let Ok(id) = ContentId::parse(&value) {
+                reachable.insert(id);
+            }
         }
     }
-    // Cache content is reachable *to gc* and survivable only through eviction.
-    // Collecting it here and evicting it there would be two collectors racing to
-    // delete the same bytes, each undoing the other's policy: the ceiling is the
-    // rule for cache content, and reachability is the rule for everything else.
     if table_exists(db, "cache")? {
         let mut statement = db.prepare("SELECT content_id FROM cache")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         for row in rows {
-            reachable.insert(ContentId(row?));
+            let value = row?;
+            if let Ok(id) = ContentId::parse(&value) {
+                reachable.insert(id);
+            }
+        }
+    }
+    if table_exists(db, "worktree_overrides")? {
+        let mut statement =
+            db.prepare("SELECT content_id FROM worktree_overrides WHERE content_id IS NOT NULL")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let value = row?;
+            if let Ok(id) = ContentId::parse(&value) {
+                reachable.insert(id);
+            }
+        }
+    }
+    if table_exists(db, "worktree_journal")? {
+        let mut statement = db.prepare(
+            "SELECT content_id FROM worktree_journal WHERE content_id IS NOT NULL
+             UNION SELECT base_content_id FROM worktree_journal WHERE base_content_id IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let value = row?;
+            if let Ok(id) = ContentId::parse(&value) {
+                reachable.insert(id);
+            }
         }
     }
     Ok(reachable)
@@ -2627,9 +4108,7 @@ fn table_exists(db: &Connection, table: &str) -> Result<bool, VfsError> {
     )?)
 }
 
-/// Another root's reachable set, read without taking its namespace over.
-///
-/// `None` means the root is gone, which is what a stale registration looks like.
+#[allow(dead_code)]
 fn reachable_at(root: &Path) -> Result<Option<BTreeSet<ContentId>>, VfsError> {
     if !root.is_dir() {
         return Ok(None);
@@ -3844,5 +5323,573 @@ mod tests {
         drop(legacy);
         let mut legacy = Vfs::open_with(&root, NodeRole::Full, Some(&cas)).unwrap();
         assert_eq!(legacy.get("notes/a.md").unwrap(), bytes);
+    }
+
+    fn tight_policy(high: u64, low: u64) -> LodPolicy {
+        LodPolicy {
+            max_cache_bytes: high,
+            evict_after_write: false,
+            high_watermark_bytes: high,
+            low_watermark_bytes: low,
+            reserved_dirty_bytes: 0,
+            reserved_staging_bytes: 0,
+            keep_recent_ms: 0,
+        }
+    }
+
+    fn independent_receipt(vfs: &Vfs, id: &ContentId, size: u64) {
+        vfs.record_replica_receipt_with(id, "remote", size, "remote", "remote-domain")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_bounded_cache_evicts_lru_to_the_low_watermark() {
+        let (_temp, mut vfs) = workspace();
+        let first = vfs
+            .put_cache("target/one", &vec![1u8; 1000], "application/octet-stream")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let second = vfs
+            .put_cache("target/two", &vec![2u8; 1000], "application/octet-stream")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let third = vfs
+            .put_cache("target/three", &vec![3u8; 1000], "application/octet-stream")
+            .unwrap();
+        for id in [&first, &second, &third] {
+            independent_receipt(&vfs, id, 1000);
+        }
+        assert_eq!(vfs.held_bytes().unwrap(), 3000);
+
+        // 4000 would cross 3500; reclaim to 2500 minus the incoming 1000, so
+        // two oldest entries go and the recent one plus the new one stay.
+        vfs.set_storage_policy(tight_policy(3500, 2500));
+        let fourth = vfs
+            .put_cache("target/four", &vec![4u8; 1000], "application/octet-stream")
+            .unwrap();
+        let left: Vec<ContentId> = vfs
+            .cache_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.content_id)
+            .collect();
+        assert_eq!(left.len(), 2);
+        assert!(left.contains(&third), "the recent object is kept");
+        assert!(left.contains(&fourth), "the new object was admitted");
+        assert!(!left.contains(&first) && !left.contains(&second));
+        assert_eq!(vfs.held_bytes().unwrap(), 2000);
+    }
+
+    #[test]
+    fn staged_hydration_publishes_only_verified_bytes_and_preserves_metadata() {
+        let (temp, mut vfs) = workspace();
+        let bytes = vec![6u8; 8192];
+        let id = ContentId::from_bytes(&bytes);
+        vfs.register_placeholder(
+            "notes/staged.bin",
+            id.clone(),
+            bytes.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        let staged = vfs.staging_path_for(&id).unwrap();
+        std::fs::write(&staged, &bytes).unwrap();
+        let entry = vfs
+            .hydrate_staged("notes/staged.bin", &staged, &id)
+            .unwrap();
+        assert_eq!(entry.hydration, Hydration::Present);
+        assert_eq!(vfs.get("notes/staged.bin").unwrap(), bytes);
+        assert!(vfs.verify_content(&id).unwrap());
+        assert!(!staged.exists(), "verified staging is renamed into CAS");
+
+        let wrong = vec![7u8; 8192];
+        let wrong_id = ContentId::from_bytes(&wrong);
+        vfs.register_placeholder(
+            "notes/bad.bin",
+            wrong_id.clone(),
+            wrong.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        let staged = vfs.staging_path_for(&wrong_id).unwrap();
+        std::fs::write(&staged, vec![8u8; wrong.len()]).unwrap();
+        assert!(
+            vfs.hydrate_staged("notes/bad.bin", &staged, &wrong_id)
+                .is_err()
+        );
+        assert_eq!(
+            vfs.file("notes/bad.bin").unwrap().unwrap().hydration,
+            Hydration::Placeholder
+        );
+        assert!(!vfs.verify_content(&wrong_id).unwrap());
+        let _ = temp;
+    }
+
+    #[test]
+    fn exhaustion_refuses_a_write_before_it_lands() {
+        let (_temp, mut vfs) = workspace();
+        vfs.set_storage_policy(tight_policy(500, 0));
+        let error = vfs
+            .put_cache(
+                "target/too-big",
+                &vec![4u8; 1000],
+                "application/octet-stream",
+            )
+            .unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert_eq!(vfs.held_bytes().unwrap(), 0);
+        assert!(vfs.cache_entries().unwrap().is_empty());
+
+        let error = vfs
+            .put(
+                "notes/too-big.bin",
+                &vec![5u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert!(vfs.file("notes/too-big.bin").unwrap().is_none());
+    }
+
+    #[test]
+    fn namespace_eviction_preserves_metadata_and_hydrates_again() {
+        let (_temp, mut vfs) = workspace();
+        let bytes = vec![7u8; 4096];
+        let entry = vfs
+            .put(
+                "notes/big.bin",
+                &bytes,
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &entry.content_id, entry.size);
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(1000, 0));
+        assert_eq!(vfs.evict_budget_to(0).unwrap(), 1);
+        let placeholder = vfs.file("notes/big.bin").unwrap().unwrap();
+        assert_eq!(placeholder.hydration, Hydration::Placeholder);
+        assert_eq!(placeholder.size, bytes.len() as u64);
+        assert_eq!(placeholder.media_type, "application/octet-stream");
+        assert!(matches!(
+            vfs.get("notes/big.bin"),
+            Err(VfsError::NotHydrated(_))
+        ));
+
+        // The watermark policy only refuses the new bytes while they do not
+        // fit; once there is room the same path rehydrates from CAS.
+        vfs.set_storage_policy(tight_policy(10_000, 0));
+        vfs.hydrate("notes/big.bin", &bytes).unwrap();
+        assert_eq!(vfs.get("notes/big.bin").unwrap(), bytes);
+        assert_eq!(vfs.held_bytes().unwrap(), 4096);
+    }
+
+    #[test]
+    fn dirty_unacknowledged_content_is_not_evicted() {
+        let (_temp, mut vfs) = workspace();
+        let entry = vfs
+            .put(
+                "notes/dirty.bin",
+                &vec![9u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &entry.content_id, entry.size);
+        vfs.set_storage_policy(tight_policy(1000, 0));
+        let error = vfs.evict_budget_to(0).unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert_eq!(vfs.get("notes/dirty.bin").unwrap(), vec![9u8; 1000]);
+
+        let pending = vfs.pending(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        vfs.ack(&[pending[0].id]).unwrap();
+        assert_eq!(vfs.evict_budget_to(0).unwrap(), 1);
+        assert_eq!(
+            vfs.file("notes/dirty.bin").unwrap().unwrap().hydration,
+            Hydration::Placeholder
+        );
+    }
+
+    #[test]
+    fn pinned_leased_and_unbacked_content_fail_closed_under_pressure() {
+        let (_temp, mut vfs) = workspace();
+        let pinned = vfs
+            .put(
+                "notes/pinned.bin",
+                &vec![1u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        vfs.set_pinned("notes/pinned.bin", true).unwrap();
+        independent_receipt(&vfs, &pinned.content_id, pinned.size);
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(500, 0));
+        assert!(matches!(
+            vfs.evict_budget_to(0),
+            Err(VfsError::StorageBackpressure { .. })
+        ));
+        assert_eq!(vfs.get("notes/pinned.bin").unwrap(), vec![1u8; 1000]);
+        vfs.set_storage_policy(tight_policy(10_000, 0));
+
+        let leased = vfs
+            .put(
+                "notes/leased.bin",
+                &vec![2u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &leased.content_id, leased.size);
+        vfs.lease("notes/leased.bin", "builder", 60_000).unwrap();
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(2500, 0));
+        assert!(matches!(
+            vfs.evict_budget_to(0),
+            Err(VfsError::StorageBackpressure { .. })
+        ));
+        assert_eq!(vfs.get("notes/leased.bin").unwrap(), vec![2u8; 1000]);
+        vfs.release("notes/leased.bin", "builder").unwrap();
+        vfs.set_storage_policy(tight_policy(10_000, 0));
+
+        let unbacked = vfs
+            .put(
+                "notes/unbacked.bin",
+                &vec![3u8; 1000],
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        for op in vfs.pending(10).unwrap() {
+            vfs.ack(&[op.id]).unwrap();
+        }
+        vfs.set_storage_policy(tight_policy(4000, 0));
+        // The unbacked entry has no independent receipt; the other two remain
+        // protected by pin/lease, so the pressure is refused rather than
+        // deleting the only durable copy.
+        vfs.lease("notes/leased.bin", "builder", 60_000).unwrap();
+        let error = vfs.evict_budget_to(0).unwrap_err();
+        assert!(matches!(error, VfsError::StorageBackpressure { .. }));
+        assert!(vfs.file("notes/unbacked.bin").unwrap().is_some());
+        assert_eq!(unbacked.size, 1000);
+    }
+
+    /// Every chunk file in a content store.
+    fn chunk_files(cas: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let Ok(shards) = fs::read_dir(cas.join("chunks")) else {
+            return files;
+        };
+        for shard in shards {
+            let shard = shard.unwrap();
+            if !shard.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files
+    }
+
+    fn write_raw_object(cas: &Path, id: &ContentId, bytes: &[u8]) -> PathBuf {
+        let hex = id.hex();
+        let path = cas.join("objects").join(&hex[..2]).join(hex);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn make_old(path: &Path) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
+    #[test]
+    fn chunked_revisions_dedupe_unchanged_chunks_and_verify_content_ids() {
+        let (temp, mut vfs) = workspace();
+        let cas = temp.path().join("cas");
+        let original: Vec<u8> = (0..(2 * 1024 * 1024 + 123))
+            .map(|n| ((n * 31 + (n >> 6)) % 251) as u8)
+            .collect();
+
+        let first = vfs
+            .put_chunked(
+                "docs/large.bin",
+                &original,
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        assert_eq!(vfs.get("docs/large.bin").unwrap(), original);
+        assert!(vfs.verify_content(&first.content_id).unwrap());
+        assert_eq!(object_files(&cas).len(), 1, "one whole-file manifest");
+        let chunks_first = chunk_files(&cas).len();
+        assert!(chunks_first > 1, "large file is split into chunks");
+
+        // The same bytes at another path are the same content id and cost no
+        // additional object or chunk bytes.
+        let duplicate = vfs
+            .put_chunked(
+                "docs/copy.bin",
+                &original,
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        assert_eq!(duplicate.content_id, first.content_id);
+        assert_eq!(object_files(&cas).len(), 1, "duplicate write dedupes");
+        assert_eq!(chunk_files(&cas).len(), chunks_first);
+
+        // A same-length edit in the middle creates v2 while leaving v1
+        // addressable and reusing every untouched chunk.
+        let mut edited = original.clone();
+        let middle = edited.len() / 2;
+        for byte in &mut edited[middle..middle + 64] {
+            *byte ^= 0x5a;
+        }
+        let second = vfs
+            .put_chunked(
+                "docs/large.bin",
+                &edited,
+                "application/octet-stream",
+                Expect::Version(1),
+            )
+            .unwrap();
+        assert_eq!(second.version, 2);
+        assert_ne!(second.content_id, first.content_id);
+        assert_eq!(vfs.get("docs/large.bin").unwrap(), edited);
+        assert_eq!(vfs.content(&first.content_id).unwrap(), original);
+        assert_eq!(vfs.content(&second.content_id).unwrap(), edited);
+        assert!(vfs.verify_content(&second.content_id).unwrap());
+        assert_eq!(
+            &vfs.content_range(&second.content_id, middle as u64 - 8, 80)
+                .unwrap()[8..72],
+            &edited[middle..middle + 64]
+        );
+        let chunks_after = chunk_files(&cas).len();
+        let added = chunks_after.saturating_sub(chunks_first);
+        assert!(
+            added > 0 && added <= 4,
+            "a local edit adds only a few chunks, got {added}"
+        );
+        assert!(
+            added < chunks_first,
+            "a revision must not copy the whole file: {added} new vs {chunks_first} original chunks"
+        );
+        let stats = vfs.stats(DEFAULT_GC_GRACE_MS).unwrap();
+        assert_eq!(stats.manifest_object_count, 2);
+        assert_eq!(stats.chunk_count, chunks_after);
+        assert!(stats.unique_reachable_physical_bytes < (original.len() as u64 * 2));
+    }
+
+    #[test]
+    fn gc_dry_run_lists_candidates_and_apply_prunes_only_old_unreachable_content() {
+        let (temp, mut vfs) = workspace();
+        let cas = temp.path().join("cas");
+
+        // Reachable, pinned, leased, and dirty-overlay content all stay.
+        let reachable = vfs
+            .put("notes/keep.txt", b"reachable", "text/plain", Expect::Any)
+            .unwrap();
+        let pinned = vfs
+            .put("notes/pinned.txt", b"pinned", "text/plain", Expect::Any)
+            .unwrap();
+        vfs.set_pinned("notes/pinned.txt", true).unwrap();
+        let leased = vfs
+            .put("notes/leased.txt", b"leased", "text/plain", Expect::Any)
+            .unwrap();
+        vfs.lease("notes/leased.txt", "builder", 60_000).unwrap();
+        let cached = vfs
+            .put_cache(
+                "target/artifact",
+                b"cached pinned",
+                "application/octet-stream",
+            )
+            .unwrap();
+        vfs.pin_cache(&cached, true).unwrap();
+        let override_id = ContentId::from_bytes(b"dirty-overlay-bytes");
+        let override_path = write_raw_object(&cas, &override_id, b"dirty-overlay-bytes");
+        make_old(&override_path);
+        vfs.db
+            .execute(
+                "INSERT INTO worktree_overrides(worktree,path,op,content_id,media_type,size)
+                 VALUES('wt','dirty.txt','upsert',?1,'text/plain',?2)",
+                params![override_id.to_string(), 19i64],
+            )
+            .unwrap();
+
+        // Orphans: one recent, one past grace.
+        let recent_id = ContentId::from_bytes(b"recent orphan");
+        let recent_path = write_raw_object(&cas, &recent_id, b"recent orphan");
+        let old_id = ContentId::from_bytes(b"old orphan");
+        let old_path = write_raw_object(&cas, &old_id, b"old orphan");
+        make_old(&old_path);
+        for entry in [&reachable, &pinned, &leased] {
+            let hex = entry.content_id.hex();
+            make_old(&cas.join("objects").join(&hex[..2]).join(hex));
+        }
+        let cache_hex = cached.hex();
+        make_old(&cas.join("objects").join(&cache_hex[..2]).join(cache_hex));
+
+        let stats = vfs.stats(60_000).unwrap();
+        assert_eq!(stats.reachability.worktree_override_ids, 1);
+        assert_eq!(stats.reachability.leases, 1);
+        assert_eq!(stats.reachability.active_leases, 1);
+        assert_eq!(stats.reachability.pinned_files, 1);
+        assert_eq!(stats.reachability.pinned_cache, 1);
+        assert_eq!(
+            stats.prunable_object_count, 1,
+            "only old orphan is past grace"
+        );
+        assert_eq!(
+            stats.recent_protected_object_count, 1,
+            "recent orphan is protected"
+        );
+
+        // Dry-run reports the exact candidate and mutates nothing.
+        let dry = vfs
+            .gc_with_options(&GcOptions {
+                dry_run: true,
+                grace_ms: 60_000,
+                write_receipt: true,
+            })
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.candidate_objects.len(), 1);
+        assert_eq!(dry.candidate_objects[0].content_id, old_id.to_string());
+        assert!(old_path.exists(), "dry-run never deletes");
+        assert!(dry.physical_after_bytes.is_none());
+        assert!(dry.receipt_path.is_none());
+
+        // Apply removes only the old orphan and writes a receipt/readback.
+        let applied = vfs
+            .gc_with_options(&GcOptions {
+                dry_run: false,
+                grace_ms: 60_000,
+                write_receipt: true,
+            })
+            .unwrap();
+        assert_eq!(applied.removed_objects, 1);
+        assert_eq!(applied.removed_chunks, 0);
+        assert!(!old_path.exists(), "old orphan pruned");
+        assert!(recent_path.exists(), "recent orphan kept by grace");
+        assert!(override_path.exists(), "dirty overlay content kept");
+        assert_eq!(vfs.get("notes/keep.txt").unwrap(), b"reachable");
+        assert_eq!(vfs.get("notes/pinned.txt").unwrap(), b"pinned");
+        assert_eq!(vfs.get("notes/leased.txt").unwrap(), b"leased");
+        assert!(vfs.content(&override_id).is_ok());
+        assert!(vfs.content(&cached).is_ok());
+        assert!(applied.physical_after_bytes.unwrap() < applied.physical_before_bytes);
+        assert!(applied.readback.checked > 0);
+        assert_eq!(applied.readback.failed, 0);
+        let receipt = applied.receipt_path.expect("apply receipt path");
+        let receipt_bytes = fs::read_to_string(receipt).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&receipt_bytes).unwrap();
+        assert_eq!(decoded["removed_objects"], 1);
+        assert_eq!(decoded["dry_run"], false);
+    }
+
+    #[test]
+    fn chunk_gc_keeps_chunks_shared_with_reachable_revisions() {
+        let (temp, mut vfs) = workspace();
+        let cas = temp.path().join("cas");
+        let mut first: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|n| ((n * 19 + (n >> 4)) % 251) as u8)
+            .collect();
+        let entry1 = vfs
+            .put_chunked(
+                "docs/a.bin",
+                &first,
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        let mut second = first.clone();
+        second[first.len() / 2] ^= 1;
+        let entry2 = vfs
+            .put_chunked(
+                "docs/a.bin",
+                &second,
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        assert_ne!(entry1.content_id, entry2.content_id);
+        let before = chunk_files(&cas).len();
+        // Remove the older version from history and export the newer one, then
+        // drop the namespace: the export keeps the manifest, its chunks stay.
+        vfs.db
+            .execute(
+                "DELETE FROM versions WHERE content_id=?1",
+                params![entry1.content_id.to_string()],
+            )
+            .unwrap();
+        vfs.remove("docs/a.bin").unwrap();
+        vfs.db.execute("DELETE FROM versions", []).unwrap();
+        vfs.db.execute("DELETE FROM changes", []).unwrap();
+        vfs.db
+            .execute(
+                "INSERT INTO exports(content_id,path,destination,recorded_at_ms)
+                 VALUES(?1,'docs/a.bin','/tmp/export',?2)",
+                params![entry2.content_id.to_string(), now_ms()],
+            )
+            .unwrap();
+        let dry = vfs
+            .gc_with_options(&GcOptions {
+                dry_run: false,
+                grace_ms: 0,
+                write_receipt: false,
+            })
+            .unwrap();
+        // The first version's manifest and its unshared chunks go; chunks still
+        // named by the exported second manifest are retained.
+        assert_eq!(dry.removed_objects, 1);
+        assert!(dry.removed_chunks > 0);
+        assert!(chunk_files(&cas).len() < before);
+        let kept = vfs.content(&entry2.content_id).unwrap();
+        assert_eq!(kept, second);
+        first.clear();
+    }
+
+    #[test]
+    fn retirement_refuses_pending_outbox_and_accepts_a_verified_watermark() {
+        let (_temp, mut vfs) = workspace();
+        let entry = vfs
+            .put(
+                "notes/retire.bin",
+                b"keep me",
+                "application/octet-stream",
+                Expect::Any,
+            )
+            .unwrap();
+        independent_receipt(&vfs, &entry.content_id, entry.size);
+        let before = vfs.retirement_readiness().unwrap();
+        assert!(!before.can_retire);
+        assert_eq!(before.pending_ops, 1);
+        assert!(matches!(
+            vfs.assert_retirement_ready(),
+            Err(VfsError::RetirementRefused { .. })
+        ));
+
+        let pending = vfs.pending(10).unwrap();
+        vfs.ack(&[pending[0].id]).unwrap();
+        let after = vfs.retirement_readiness().unwrap();
+        assert!(after.can_retire, "reasons: {:?}", after.reasons);
+        assert_eq!(after.pending_ops, 0);
+        assert_eq!(after.held_bytes, 7);
+        vfs.assert_retirement_ready().unwrap();
     }
 }

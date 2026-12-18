@@ -8,10 +8,10 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use fungos_vfs::{
-    Anchor, ApplyOutcome, BlockId, CheckoutOptions, CommentFile, ContentId, Doc, DocFile, Docx,
-    Expect, NodeRole, PathPolicy, RecordOptions, ReplicaConfig, ReplicaSpec, SourceMode,
-    SyncServer, Transcript, Vfs, attach_project, checkout, export_dir, import_pi,
-    import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc, materialize,
+    Anchor, ApplyOutcome, BlockId, CheckoutOptions, CommentFile, ContentId, DEFAULT_GC_GRACE_MS,
+    Doc, DocFile, Docx, Expect, GcOptions, NodeRole, PathPolicy, RecordOptions, ReplicaConfig,
+    ReplicaSpec, SourceMode, SyncServer, Transcript, Vfs, attach_project, checkout, export_dir,
+    import_pi, import_pi_incremental, ingest_dir_with_policy, list_projects, load_doc, materialize,
     migrate_storage_with_cas, pull_over_quic_with, pull_over_ssh, record, request_pull,
     to_markdown, to_operator, worktree_changes, worktrees,
 };
@@ -62,6 +62,10 @@ enum Command {
         /// a content id means the same thing on every store.
         #[arg(long)]
         base: Option<String>,
+        /// Store content as content-defined chunks plus a manifest so revisions
+        /// reuse unchanged chunks.
+        #[arg(long)]
+        chunked: bool,
     },
     Get {
         path: String,
@@ -118,7 +122,36 @@ enum Command {
     Ack {
         ids: Vec<i64>,
     },
-    Gc,
+    /// Plan or apply garbage collection across every registered root.
+    Gc {
+        /// Report the exact candidate list and safety proof without deleting.
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete verified-unreachable content past the grace period and write
+        /// a receipt under <cas>/receipts/.
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, default_value_t = DEFAULT_GC_GRACE_MS)]
+        grace_ms: u64,
+        #[arg(long)]
+        json: bool,
+        /// Print every object/chunk candidate in human-readable form.
+        #[arg(long)]
+        list: bool,
+        /// Write an apply receipt under <cas>/receipts/ (also implied by --apply).
+        #[arg(long)]
+        receipt: bool,
+    },
+    /// Machine-wide logical/unique/physical/reachable/orphan CAS accounting.
+    Stats {
+        #[arg(long, default_value_t = DEFAULT_GC_GRACE_MS)]
+        grace_ms: u64,
+        #[arg(long)]
+        json: bool,
+        /// Print every orphan object and chunk in human-readable form.
+        #[arg(long)]
+        list_orphans: bool,
+    },
     /// Move this root's blobs into the shared content store and retire its
     /// `.fungos` directory. Reads fall back to the old location until then, so
     /// this is safe to run at any time and safe to run twice.
@@ -294,7 +327,7 @@ enum Command {
     },
     /// The build cache: content this root may forget.
     Cache {
-        /// `put`, `ls`, `pin`, `unpin`, or `evict`.
+        /// `put`, `ls`, `pin`, `unpin`, `evict`, `pressure`, or `policy`.
         mode: String,
         /// The file to file, for `put`.
         file: Option<PathBuf>,
@@ -344,6 +377,18 @@ enum Command {
         /// local domain.
         #[arg(long)]
         storage_domain: Option<String>,
+        /// Stable node identity for a durable replica. Required for disk/nas.
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Site identity for a durable replica.
+        #[arg(long)]
+        site: Option<String>,
+        /// Failure domain recorded on the replica and its receipts.
+        #[arg(long)]
+        failure_domain: Option<String>,
+        /// Observed backing identity for a mounted NAS path.
+        #[arg(long)]
+        backing_identity: Option<String>,
         /// Only the prefix to push or verify.
         #[arg(long, default_value = "")]
         prefix: String,
@@ -525,6 +570,7 @@ fn run() -> anyhow::Result<()> {
             media_type,
             expected_version,
             base,
+            chunked,
         } => {
             let bytes = fs::read(&file)?;
             let base_id = base
@@ -537,7 +583,11 @@ fn run() -> anyhow::Result<()> {
                 (None, Some(version)) => Expect::Version(version),
                 (None, None) => Expect::Any,
             };
-            let entry = vfs.put(&path, &bytes, &media_type, expect)?;
+            let entry = if chunked {
+                vfs.put_chunked(&path, &bytes, &media_type, expect)?
+            } else {
+                vfs.put(&path, &bytes, &media_type, expect)?
+            };
             println!("{}", serde_json::to_string_pretty(&entry)?);
         }
         Command::Get { path, output } => {
@@ -624,8 +674,168 @@ fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&vfs.pending(limit)?)?);
         }
         Command::Ack { ids } => vfs.ack(&ids)?,
-        Command::Gc => {
-            println!("{}", vfs.gc()?);
+        Command::Gc {
+            dry_run,
+            apply,
+            grace_ms,
+            json,
+            list,
+            receipt,
+        } => {
+            if dry_run && apply {
+                anyhow::bail!("--dry-run and --apply are mutually exclusive");
+            }
+            let dry_run = !apply;
+            let report = vfs.gc_with_options(&GcOptions {
+                dry_run,
+                grace_ms,
+                write_receipt: !dry_run || receipt,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "gc {} grace_ms={} physical_before={} physical_after={} reachable_objects={} reachable_bytes={} orphan_objects={} orphan_bytes={} candidate_objects={} candidate_object_bytes={} orphan_chunks={} orphan_chunk_bytes={} candidate_chunks={} candidate_chunk_bytes={} recent_protected_objects={} recent_protected_bytes={} removed_objects={} removed_chunks={} reclaimed_bytes={} readback={}/{} roots_read={}/{} roots_missing={}",
+                    if report.dry_run { "dry-run" } else { "applied" },
+                    report.grace_ms,
+                    report.physical_before_bytes,
+                    report
+                        .physical_after_bytes
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    report.reachable_object_count,
+                    report.reachable_object_bytes,
+                    report.orphan_object_count,
+                    report.orphan_object_bytes,
+                    report.candidate_object_count,
+                    report.candidate_object_bytes,
+                    report.orphan_chunk_count,
+                    report.orphan_chunk_bytes,
+                    report.candidate_chunk_count,
+                    report.candidate_chunk_bytes,
+                    report.recent_protected_object_count,
+                    report.recent_protected_object_bytes,
+                    report.removed_objects,
+                    report.removed_chunks,
+                    report.reclaimed_bytes,
+                    report.readback.ok,
+                    report.readback.checked,
+                    report.reachability.roots_read,
+                    report.reachability.registered_roots,
+                    report.reachability.roots_missing,
+                );
+                if let Some(path) = &report.receipt_path {
+                    println!("receipt={path}");
+                }
+                if list {
+                    for candidate in &report.candidate_objects {
+                        println!(
+                            "object\t{}\t{}\t{}\t{}",
+                            candidate.content_id,
+                            candidate.bytes,
+                            candidate.age_ms,
+                            candidate.modified_ms
+                        );
+                    }
+                    for candidate in &report.candidate_chunks {
+                        println!(
+                            "chunk\t{}\t{}\t{}\t{}",
+                            candidate.content_id,
+                            candidate.bytes,
+                            candidate.age_ms,
+                            candidate.modified_ms
+                        );
+                    }
+                }
+            }
+        }
+        Command::Stats {
+            grace_ms,
+            json,
+            list_orphans,
+        } => {
+            let stats = vfs.stats(grace_ms)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "cas={} objects={} manifests={} chunks={} physical_bytes={} physical_allocated={} incoming_files={} incoming_bytes={} logical_current={} logical_history={} unique_reachable_objects={} unique_reachable_logical={} unique_reachable_physical={} reachable_chunks={} reachable_chunk_bytes={} orphan_objects={} orphan_object_bytes={} orphan_chunks={} orphan_chunk_bytes={} prunable_objects={} prunable_object_bytes={} prunable_chunks={} prunable_chunk_bytes={} recent_protected_objects={} recent_protected_object_bytes={} recent_protected_chunks={} recent_protected_chunk_bytes={} missing_ids={} dedupe_current={:.4} dedupe_all={:.4} grace_ms={} roots_read={}/{} missing_roots={}",
+                    stats.cas_dir,
+                    stats.object_count,
+                    stats.manifest_object_count,
+                    stats.chunk_count,
+                    stats.physical_bytes,
+                    stats.physical_allocated_bytes,
+                    stats.incoming_files,
+                    stats.incoming_bytes,
+                    stats.logical_current_bytes,
+                    stats.logical_history_bytes,
+                    stats.unique_reachable_object_count,
+                    stats.unique_reachable_logical_bytes,
+                    stats.unique_reachable_physical_bytes,
+                    stats.reachable_chunk_count,
+                    stats.reachable_chunk_bytes,
+                    stats.orphan_object_count,
+                    stats.orphan_object_bytes,
+                    stats.orphan_chunk_count,
+                    stats.orphan_chunk_bytes,
+                    stats.prunable_object_count,
+                    stats.prunable_object_bytes,
+                    stats.prunable_chunk_count,
+                    stats.prunable_chunk_bytes,
+                    stats.recent_protected_object_count,
+                    stats.recent_protected_object_bytes,
+                    stats.recent_protected_chunk_count,
+                    stats.recent_protected_chunk_bytes,
+                    stats.missing_object_ids,
+                    stats.dedupe_ratio_current,
+                    stats.dedupe_ratio_all_references,
+                    stats.grace_ms,
+                    stats.reachability.roots_read,
+                    stats.reachability.registered_roots,
+                    stats.reachability.roots_missing,
+                );
+                for bucket in &stats.orphan_age_buckets {
+                    println!(
+                        "orphan_age\t{}\t{}\t{}",
+                        bucket.label, bucket.count, bucket.bytes
+                    );
+                }
+                for bucket in &stats.orphan_size_buckets {
+                    println!(
+                        "orphan_size\t{}\t{}\t{}",
+                        bucket.label, bucket.count, bucket.bytes
+                    );
+                }
+                for root in stats.roots.iter().take(20) {
+                    println!(
+                        "root\t{}\tfiles={}\tfiles_bytes={}\tversions={}\tversions_bytes={}\toverrides={}\tjournal={}\tcache={}\tleases={}",
+                        root.root,
+                        root.files,
+                        root.files_bytes,
+                        root.versions,
+                        root.versions_bytes,
+                        root.worktree_overrides,
+                        root.worktree_journal,
+                        root.cache_entries,
+                        root.active_leases,
+                    );
+                }
+                if list_orphans {
+                    for orphan in &stats.orphan_objects {
+                        println!(
+                            "orphan_object\t{}\t{}\t{}",
+                            orphan.content_id, orphan.bytes, orphan.age_ms
+                        );
+                    }
+                    for orphan in &stats.orphan_chunks {
+                        println!(
+                            "orphan_chunk\t{}\t{}\t{}",
+                            orphan.content_id, orphan.bytes, orphan.age_ms
+                        );
+                    }
+                }
+            }
         }
         Command::Evict { max_bytes } => {
             println!("{}", vfs.evict_to(max_bytes)?);
@@ -1050,10 +1260,37 @@ fn run() -> anyhow::Result<()> {
                     serde_json::json!({
                         "evicted": vfs.evict_cache_to(max)?,
                         "cached_bytes": vfs.cached_bytes()?,
+                        "held_bytes": vfs.held_bytes()?,
                     })
                 );
             }
-            other => anyhow::bail!("cache mode must be put, ls, pin, unpin or evict, not {other}"),
+            "pressure" => {
+                let max =
+                    max_bytes.ok_or_else(|| anyhow::anyhow!("cache pressure needs --max-bytes"))?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "evicted": vfs.evict_budget_to(max)?,
+                        "held_bytes": vfs.held_bytes()?,
+                        "cached_bytes": vfs.cached_bytes()?,
+                    })
+                );
+            }
+            "policy" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "policy": vfs.storage_policy(),
+                        "held_bytes": vfs.held_bytes()?,
+                        "cached_bytes": vfs.cached_bytes()?,
+                        "cache_bytes": vfs.cache_bytes()?,
+                        "retirement": vfs.retirement_readiness()?,
+                    }))?
+                );
+            }
+            other => anyhow::bail!(
+                "cache mode must be put, ls, pin, unpin, evict, pressure or policy, not {other}"
+            ),
         },
         Command::Replica {
             mode,
@@ -1065,6 +1302,10 @@ fn run() -> anyhow::Result<()> {
             read_only,
             host,
             storage_domain,
+            node_id,
+            site,
+            failure_domain,
+            backing_identity,
             prefix,
             history,
             dry_run,
@@ -1079,6 +1320,10 @@ fn run() -> anyhow::Result<()> {
                     path,
                     endpoint,
                     read_only,
+                    node_id: node_id.or(host.clone()),
+                    site,
+                    failure_domain: failure_domain.or(storage_domain.clone()),
+                    backing_identity,
                 });
                 // Built before it is saved: a replica this build cannot reach is
                 // a typo to fix now, not a backup that has been failing for a week.
@@ -1148,19 +1393,23 @@ fn run() -> anyhow::Result<()> {
                         }));
                         continue;
                     }
-                    let bytes = match vfs.content(id) {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            missing_local += 1;
-                            outcomes.push(serde_json::json!({
-                                "content_id": id.to_string(),
-                                "outcome": "missing-local",
-                                "detail": error.to_string(),
-                            }));
-                            continue;
-                        }
+                    let local_path = vfs.content_path(id);
+                    let batch = match &local_path {
+                        Some(path) => replicas.put_all_from_path(id, path),
+                        None => match vfs.content(id) {
+                            Ok(bytes) => replicas.put_all(id, &bytes),
+                            Err(error) => {
+                                missing_local += 1;
+                                outcomes.push(serde_json::json!({
+                                    "content_id": id.to_string(),
+                                    "outcome": "missing-local",
+                                    "detail": error.to_string(),
+                                }));
+                                continue;
+                            }
+                        },
                     };
-                    for outcome in replicas.put_all(id, &bytes) {
+                    for outcome in batch {
                         match outcome.outcome {
                             "added" => added += 1,
                             "already" => already += 1,
@@ -1208,12 +1457,21 @@ fn run() -> anyhow::Result<()> {
                         }
                         match source.fetch(id, 0) {
                             Ok(bytes) if ContentId::from_bytes(&bytes) == *id => {
+                                let spec = config.spec(&destination);
+                                let receipt_host = host
+                                    .as_deref()
+                                    .or_else(|| spec.and_then(|s| s.node_id.as_deref()))
+                                    .unwrap_or("");
+                                let receipt_domain = storage_domain
+                                    .as_deref()
+                                    .or_else(|| spec.and_then(|s| s.failure_domain.as_deref()))
+                                    .unwrap_or("");
                                 vfs.record_replica_receipt_with(
                                     id,
                                     &destination,
                                     bytes.len() as u64,
-                                    host.as_deref().unwrap_or(""),
-                                    storage_domain.as_deref().unwrap_or(""),
+                                    receipt_host,
+                                    receipt_domain,
                                 )?;
                                 verified += 1;
                                 outcomes.push(serde_json::json!({

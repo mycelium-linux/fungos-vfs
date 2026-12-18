@@ -84,11 +84,46 @@ Four things make this work, and each is easy to get wrong:
 [`deploy/agora-one/`](../deploy/agora-one/README.md) has the units, `/etc/exports`
 and the refresh loop, with the reasoning for each.
 
+## Cold hydration path
+
+A cold read is admitted through the VFS high/low byte policy, then coordinated
+across local mounts with a CID lock and a bounded `flock` slot pool
+(`FUNGOS_VFS_HYDRATION_SLOTS`, default 4). The Unibus hydrator writes a
+CID-specific staging file under the shared CAS `incoming/` directory, resumes a
+verified partial prefix after an interrupted/provider-outage attempt, and the
+VFS publishes only after the full digest verifies. A cold read still fetches the
+whole object; once published, reads use verified bounded ranges. Metadata-only
+`lookup`/`stat`/`readdir` and read-only `open` do not hydrate.
+
+`StorageBackpressure` maps to `ENOSPC`; the mount also checks staging-filesystem
+free space before starting a cold fetch. Dirty, pinned, leased, and
+last-independent-replica content remains protected by the VFS policy.
+
+## Transient gateway placement
+
+`fungos-vfs` has a discovery model (`placement` module) that separates durable
+storage from ephemeral hydration/upload gateways:
+
+- `StorageProfile::Durable` may contribute to a durable receipt quorum.
+- `StorageProfile::TransientGateway` is capacity and hot-cache only; it never
+  counts toward durability.
+- A thin client selects only an exact-tenant, unexpired, capacity-admitted
+  record, preferring its own zone and then an authorized durable fallback.
+- Records carry only an endpoint and a Geode credential reference; object-store
+  credentials are not placed on compute clients.
+- `UploadJournal` distinguishes staged, uploaded, independent readback-verified,
+  and failed entries. A transient gateway readback or a local-only write is not
+  a durable acknowledgment.
+
+This is a model/test increment; no live R2/S3 or Boat credential is used here.
+
 ## Current limits
 
 - namespaces are flat VFS paths; ancestors are synthesized
 - no symlinks, xattrs, or hard links; files can be renamed but directories cannot
 - writeback is whole-file on close, not sparse or page-granular
+- cold hydration fetches the whole object into disk staging; it is not a
+  byte-range hydration protocol yet
 - one writer per file; last close wins
 - macFUSE and FUSE3 are external requirements
 - over NFS, a create and the write that follows land as two versions (the create

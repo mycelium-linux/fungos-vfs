@@ -1230,6 +1230,45 @@ impl SnapshotStaging {
         Ok(())
     }
 
+    /// Stage an entry whose verified blob is already in CAS.
+    ///
+    /// The streamed receiver hashes into a temporary file and publishes it with
+    /// [`ContentStore::put_verified_file`], then records the metadata here. This
+    /// is the path that keeps peak memory bounded by a chunk rather than by the
+    /// largest file in the snapshot.
+    pub fn stage_stored(
+        &mut self,
+        vfs: &Vfs,
+        entry: &SnapshotEntry,
+        size: u64,
+    ) -> Result<(), VfsError> {
+        let path = normalize_path(&entry.path)?;
+        match entry.kind {
+            SnapshotKind::Directory => self.directories.push(path),
+            SnapshotKind::File => {
+                let content_id = entry
+                    .content_id
+                    .clone()
+                    .ok_or_else(|| VfsError::InvalidContentId(path.clone()))?;
+                if !vfs.blobs.has(&content_id) {
+                    return Err(VfsError::NotHydrated(content_id.to_string()));
+                }
+                self.content_bytes += size;
+                self.files.push(StagedFile {
+                    path,
+                    content_id,
+                    size: i64::try_from(size).unwrap_or(i64::MAX),
+                    media_type: entry
+                        .media_type
+                        .clone()
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                    hydration: Hydration::Present,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Stage one metadata-only entry without a blob.
     ///
     /// The entry is still verified structurally (it must name content), but no

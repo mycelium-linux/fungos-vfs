@@ -9,6 +9,9 @@ pub use provider::ContentService;
 
 use std::{
     collections::HashMap,
+    fs::{self, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -158,7 +161,78 @@ impl UnibusHydrator {
     }
 }
 
+impl UnibusHydrator {
+    /// Fetch into a CID-specific staging file, resuming a verified prefix.
+    ///
+    /// The provider protocol is ranged; this path never holds the whole object
+    /// in memory. A failed attempt leaves the partial file for the next attempt
+    /// to resume. The final hash is checked here, and again when the VFS
+    /// publishes the staged file.
+    fn fetch_uncached_to_path(
+        &self,
+        content_id: &ContentId,
+        size: u64,
+        destination: &Path,
+    ) -> Result<(), VfsError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(destination)?;
+        let mut have = file.metadata()?.len();
+        if have > size {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            have = 0;
+        } else {
+            file.seek(SeekFrom::Start(0))?;
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut prefix = have;
+        while prefix > 0 {
+            let want = usize::try_from(prefix.min(buffer.len() as u64)).unwrap_or(buffer.len());
+            let read = file.read(&mut buffer[..want])?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            prefix -= read as u64;
+        }
+        file.seek(SeekFrom::End(0))?;
+        while have < size {
+            let remaining = size - have;
+            let length = remaining.min(u64::from(MAX_RANGE_BYTES)) as u32;
+            let chunk = self.request_range(content_id, have, length)?;
+            if chunk.is_empty() {
+                return Err(VfsError::Transport(format!(
+                    "empty content range for {content_id} at {have}"
+                )));
+            }
+            file.write_all(&chunk)?;
+            hasher.update(&chunk);
+            have += chunk.len() as u64;
+        }
+        file.sync_all()?;
+        if ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))? != *content_id {
+            let _ = fs::remove_file(destination);
+            return Err(VfsError::InvalidContentId(content_id.to_string()));
+        }
+        Ok(())
+    }
+}
+
 impl Hydrator for UnibusHydrator {
+    fn fetch_to_path(
+        &self,
+        _path: &str,
+        content_id: &ContentId,
+        size: u64,
+        destination: &Path,
+    ) -> Result<(), VfsError> {
+        self.fetch_uncached_to_path(content_id, size, destination)
+    }
+
     fn fetch(&self, _path: &str, content_id: &ContentId, size: u64) -> Result<Vec<u8>, VfsError> {
         let (flight, leader) = {
             let mut flights = self.flights.lock().expect("hydration flight map");

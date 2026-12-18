@@ -8,6 +8,7 @@ description = "Unibus content hydrator for fungos-vfs"
 repository = "https://github.com/fungOS-linux/fungos-vfs"
 
 [dependencies]
+blake3 = "1"
 fungos-vfs = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 futures = "0.3"

@@ -23,16 +23,27 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{ContentId, VfsError};
+use crate::{
+    ContentId, VfsError,
+    chunk::{MAX_CHUNK, split},
+};
 
 /// This application's directory under the platform data directory.
 const APP_DIR: &str = "fungos-vfs";
 /// Objects, sharded by the first two hex characters of their content id.
 const OBJECTS: &str = "objects";
+/// Content-defined chunks referenced by chunked object manifests.
+const CHUNKS: &str = "chunks";
 /// Markers naming the roots that reference this store.
 const ROOTS: &str = "roots";
+/// GC/apply receipts live outside the object namespace.
+pub const RECEIPTS: &str = "receipts";
+/// Staging files that have been admitted but not yet published.
+pub const INCOMING: &str = "incoming";
+/// Header distinguishing a chunk manifest from raw object bytes.
+pub const MANIFEST_MAGIC: &[u8] = b"FUNGOS-CHUNK-MANIFEST-V1\n";
 /// Point this at a directory to override where content lives.
 const CAS_ENV: &str = "FUNGOS_VFS_CAS";
 
@@ -71,6 +82,8 @@ fn data_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, VfsE
     Err(VfsError::NoDataDirectory)
 }
 
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
+
 /// A sibling of `path` to write first and rename into place.
 ///
 /// The name has to be unique per write, not just per process: the store is
@@ -78,8 +91,7 @@ fn data_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, VfsE
 /// moment, and a name they both pick makes one of the two renames fail on a file
 /// the other has already moved.
 fn temporary_path(path: &Path) -> PathBuf {
-    static NONCE: AtomicU64 = AtomicU64::new(0);
-    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
     path.with_extension(format!("tmp-{}-{nonce}", std::process::id()))
 }
 
@@ -92,6 +104,138 @@ pub struct LegacyMigration {
     pub already_shared: usize,
     /// Files left behind because they are not objects.
     pub left_behind: usize,
+}
+
+/// One immutable chunk referenced by a chunked object manifest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkPart {
+    pub id: String,
+    pub len: u64,
+}
+
+/// A manifest stored under a whole-file content id.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkManifest {
+    pub version: u32,
+    pub size: u64,
+    pub chunks: Vec<ChunkPart>,
+}
+
+impl ChunkManifest {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VfsError> {
+        let mut bytes = MANIFEST_MAGIC.to_vec();
+        serde_json::to_writer(&mut bytes, self)
+            .map_err(|error| VfsError::Config(format!("encode chunk manifest: {error}")))?;
+        Ok(bytes)
+    }
+}
+
+/// One object file on disk, with both physical and logical accounting.
+#[derive(Clone, Debug, Serialize)]
+pub struct ObjectEntry {
+    pub content_id: ContentId,
+    pub file_bytes: u64,
+    pub allocated_bytes: u64,
+    pub logical_bytes: u64,
+    pub modified_ms: i64,
+    pub is_manifest: bool,
+    pub chunk_count: usize,
+}
+
+/// One chunk file on disk.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChunkEntry {
+    pub content_id: ContentId,
+    pub file_bytes: u64,
+    pub allocated_bytes: u64,
+    pub modified_ms: i64,
+}
+
+fn modified_ms(metadata: &fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn allocated_bytes(metadata: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.len()
+    }
+}
+
+fn read_manifest_at(path: &Path) -> Result<Option<ChunkManifest>, VfsError> {
+    let mut file = fs::File::open(path)?;
+    let mut magic = vec![0u8; MANIFEST_MAGIC.len()];
+    let mut read = 0usize;
+    while read < magic.len() {
+        let n = file.read(&mut magic[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    if read < MANIFEST_MAGIC.len() || magic != MANIFEST_MAGIC {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    file.read_to_end(&mut body)?;
+    let manifest: ChunkManifest = serde_json::from_slice(&body).map_err(|error| {
+        VfsError::Config(format!("decode chunk manifest {}: {error}", path.display()))
+    })?;
+    if manifest.version != 1 {
+        return Err(VfsError::Config(format!(
+            "unsupported chunk manifest version {} in {}",
+            manifest.version,
+            path.display()
+        )));
+    }
+    if manifest.size > 0 && manifest.chunks.is_empty() {
+        return Err(VfsError::Config(format!(
+            "chunk manifest {} has size {} but no chunks",
+            path.display(),
+            manifest.size
+        )));
+    }
+    let mut total = 0u64;
+    for part in &manifest.chunks {
+        if part.len == 0 || part.len > MAX_CHUNK as u64 {
+            return Err(VfsError::Config(format!(
+                "chunk manifest {} has invalid part length {}",
+                path.display(),
+                part.len
+            )));
+        }
+        total = total.saturating_add(part.len);
+    }
+    if total != manifest.size {
+        return Err(VfsError::Config(format!(
+            "chunk manifest {} size {} does not match parts {}",
+            path.display(),
+            manifest.size,
+            total
+        )));
+    }
+    Ok(Some(manifest))
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), VfsError> {
+    let Some(parent) = path.parent() else {
+        return Err(VfsError::InvalidPath(path.display().to_string()));
+    };
+    fs::create_dir_all(parent)?;
+    let temporary = temporary_path(path);
+    fs::write(&temporary, bytes)?;
+    fs::rename(temporary, path)?;
+    Ok(())
 }
 
 /// The content store every VFS root on this machine shares.
@@ -120,6 +264,7 @@ impl ContentStore {
     pub fn open(data: impl Into<PathBuf>, legacy: Option<PathBuf>) -> Result<Self, VfsError> {
         let data = data.into();
         fs::create_dir_all(data.join(OBJECTS))?;
+        fs::create_dir_all(data.join(CHUNKS))?;
         fs::create_dir_all(data.join(ROOTS))?;
         Ok(Self { data, legacy })
     }
@@ -132,9 +277,33 @@ impl ContentStore {
         self.data.join(OBJECTS)
     }
 
+    fn chunks(&self) -> PathBuf {
+        self.data.join(CHUNKS)
+    }
+
+    pub fn receipts_dir(&self) -> PathBuf {
+        self.data.join(RECEIPTS)
+    }
+
+    pub fn chunk_path_for(&self, id: &ContentId) -> PathBuf {
+        let hex = id.hex();
+        self.chunks().join(&hex[..2]).join(hex)
+    }
+
     pub fn path_for(&self, id: &ContentId) -> PathBuf {
         let hex = id.hex();
         self.objects().join(&hex[..2]).join(hex)
+    }
+
+    /// The existing object path, including a legacy root copy.
+    #[must_use]
+    pub fn object_path(&self, id: &ContentId) -> Option<PathBuf> {
+        let path = self.path_for(id);
+        if path.is_file() {
+            Some(path)
+        } else {
+            self.legacy_path_for(id).filter(|path| path.is_file())
+        }
     }
 
     fn legacy_path_for(&self, id: &ContentId) -> Option<PathBuf> {
@@ -157,6 +326,283 @@ impl ContentStore {
         fs::write(&temporary, bytes)?;
         fs::rename(temporary, &path)?;
         Ok(id)
+    }
+
+    /// Store bytes as content-defined chunks plus a manifest under the same
+    /// whole-file content id.
+    ///
+    /// Duplicate chunks already present in the shared store are not written
+    /// again, which is what makes a revision of a large file cost only its
+    /// changed chunks. The object path is still keyed by the whole-file blake3
+    /// id, so existing metadata, sync, and reachability rules keep working.
+    pub fn put_chunked(&self, bytes: &[u8]) -> Result<ContentId, VfsError> {
+        let id = ContentId::from_bytes(bytes);
+        let path = self.path_for(&id);
+        if path.exists() {
+            return Ok(id);
+        }
+        let mut parts = Vec::new();
+        for piece in split(bytes) {
+            let chunk_id = ContentId::from_bytes(piece);
+            let chunk_path = self.chunk_path_for(&chunk_id);
+            if !chunk_path.is_file() {
+                write_new_file(&chunk_path, piece)?;
+            }
+            parts.push(ChunkPart {
+                id: chunk_id.to_string(),
+                len: piece.len() as u64,
+            });
+        }
+        let manifest = ChunkManifest {
+            version: 1,
+            size: bytes.len() as u64,
+            chunks: parts,
+        };
+        let encoded = manifest.to_bytes()?;
+        write_new_file(&path, &encoded)?;
+        Ok(id)
+    }
+
+    /// Parse the manifest for `id`, if its local object is chunked.
+    pub fn manifest_for(&self, id: &ContentId) -> Result<Option<ChunkManifest>, VfsError> {
+        let Some(path) = self.object_path(id) else {
+            return Ok(None);
+        };
+        read_manifest_at(&path)
+    }
+
+    /// Every object file in the shared store, with its physical and logical size.
+    pub fn object_entries(&self) -> Result<Vec<ObjectEntry>, VfsError> {
+        let mut entries = Vec::new();
+        let objects = self.objects();
+        if !objects.is_dir() {
+            return Ok(entries);
+        }
+        let chunks = self.chunks();
+        let has_chunks = chunks.is_dir()
+            && fs::read_dir(&chunks)?.flatten().any(|shard| {
+                shard.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                    && fs::read_dir(shard.path())
+                        .map(|entries| entries.flatten().any(|entry| entry.path().is_file()))
+                        .unwrap_or(false)
+            });
+        for shard in fs::read_dir(&objects)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(id) = ContentId::parse(&format!("blake3:{name}")) else {
+                    continue;
+                };
+                let path = entry.path();
+                let metadata = entry.metadata()?;
+                let file_bytes = metadata.len();
+                let manifest = if has_chunks {
+                    read_manifest_at(&path)?
+                } else {
+                    None
+                };
+                let (logical_bytes, chunk_count, is_manifest) = match manifest {
+                    Some(manifest) => (manifest.size, manifest.chunks.len(), true),
+                    None => (file_bytes, 0, false),
+                };
+                entries.push(ObjectEntry {
+                    content_id: id,
+                    file_bytes,
+                    allocated_bytes: allocated_bytes(&metadata),
+                    logical_bytes,
+                    modified_ms: modified_ms(&metadata),
+                    is_manifest,
+                    chunk_count,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Every chunk file in the shared store.
+    pub fn chunk_entries(&self) -> Result<Vec<ChunkEntry>, VfsError> {
+        let mut entries = Vec::new();
+        let chunks = self.chunks();
+        if !chunks.is_dir() {
+            return Ok(entries);
+        }
+        for shard in fs::read_dir(&chunks)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(id) = ContentId::parse(&format!("blake3:{name}")) else {
+                    continue;
+                };
+                let metadata = entry.metadata()?;
+                entries.push(ChunkEntry {
+                    content_id: id,
+                    file_bytes: metadata.len(),
+                    allocated_bytes: allocated_bytes(&metadata),
+                    modified_ms: modified_ms(&metadata),
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Delete one object file, returning whether it existed.
+    pub fn remove_object(&self, id: &ContentId) -> Result<bool, VfsError> {
+        let path = self.path_for(id);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(VfsError::Io(error)),
+        }
+    }
+
+    /// Delete one chunk file, returning whether it existed.
+    pub fn remove_chunk(&self, id: &ContentId) -> Result<bool, VfsError> {
+        let path = self.chunk_path_for(id);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(VfsError::Io(error)),
+        }
+    }
+
+    /// A private temporary path on the same filesystem as the objects.
+    ///
+    /// Streamed transfers write here while they hash and verify, then hand the
+    /// path to [`Self::put_verified_file`]. Keeping it under the CAS data
+    /// directory means the final publish is a rename, not a second copy.
+    pub fn staging_path(&self) -> Result<PathBuf, VfsError> {
+        let dir = self.data.join("incoming");
+        fs::create_dir_all(&dir)?;
+        Ok(dir.join(format!(
+            "stream-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    /// Hash a staged file and publish it under its content id.
+    ///
+    /// The bytes are read once, in a bounded buffer, so a 119 MB object does
+    /// not become a 119 MB allocation. The digest is checked before the rename:
+    /// a temporary file is never installed under a name it does not hash to.
+    pub fn put_verified_file(&self, path: &Path, id: &ContentId) -> Result<(), VfsError> {
+        let mut file = fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let actual = ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))?;
+        if actual != *id {
+            let _ = fs::remove_file(path);
+            return Err(VfsError::InvalidContentId(id.to_string()));
+        }
+        let target = self.path_for(id);
+        if target.is_file() {
+            if self.verify(id)? {
+                let _ = fs::remove_file(path);
+                return Ok(());
+            }
+            // An existing object that no longer hashes to its name must not
+            // make a freshly verified staged copy disappear.
+            let _ = fs::remove_file(&target);
+        }
+        let Some(parent) = target.parent() else {
+            return Err(VfsError::InvalidPath(target.display().to_string()));
+        };
+        fs::create_dir_all(parent)?;
+        fs::rename(path, &target)?;
+        Ok(())
+    }
+
+    /// A stable staging path for one content id.
+    ///
+    /// A cold hydration can be interrupted and retried by the same or another
+    /// process. The path is derived from the CID, so the next attempt can resume
+    /// the verified prefix instead of allocating a second partial object.
+    pub fn staging_path_for(&self, id: &ContentId) -> Result<PathBuf, VfsError> {
+        let dir = self.data.join("incoming");
+        fs::create_dir_all(&dir)?;
+        Ok(dir.join(format!("{}.part", id.hex())))
+    }
+
+    /// Verify a local object without materialising it in memory.
+    ///
+    /// Returns `false` for a missing object or one whose bytes do not hash to
+    /// `id`; neither is a successful local hit.
+    pub fn verify(&self, id: &ContentId) -> Result<bool, VfsError> {
+        let path = self.path_for(id);
+        let path = if path.is_file() {
+            path
+        } else if let Some(path) = self.legacy_path_for(id) {
+            path
+        } else {
+            return Ok(false);
+        };
+        if let Some(manifest) = read_manifest_at(&path)? {
+            let mut hasher = blake3::Hasher::new();
+            let mut total = 0u64;
+            for part in &manifest.chunks {
+                let chunk_id = match ContentId::parse(&part.id) {
+                    Ok(id) => id,
+                    Err(_) => return Ok(false),
+                };
+                let chunk_path = self.chunk_path_for(&chunk_id);
+                let bytes = match fs::read(&chunk_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(VfsError::Io(error)),
+                };
+                if bytes.len() as u64 != part.len || ContentId::from_bytes(&bytes) != chunk_id {
+                    return Ok(false);
+                }
+                hasher.update(&bytes);
+                total = total.saturating_add(bytes.len() as u64);
+            }
+            if total != manifest.size {
+                return Ok(false);
+            }
+            return Ok(ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))? == *id);
+        }
+        let mut file = fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))? == *id)
     }
 
     /// Identity of the object file, if a local copy exists.
@@ -193,13 +639,38 @@ impl ContentStore {
         offset: u64,
         length: u32,
     ) -> Result<Vec<u8>, VfsError> {
-        let path = self.path_for(id);
-        let path = if path.is_file() {
-            path
-        } else {
-            self.legacy_path_for(id)
-                .ok_or_else(|| VfsError::NotHydrated(id.to_string()))?
-        };
+        let path = self
+            .object_path(id)
+            .ok_or_else(|| VfsError::NotHydrated(id.to_string()))?;
+        if let Some(manifest) = read_manifest_at(&path)? {
+            let end = offset.saturating_add(u64::from(length)).min(manifest.size);
+            if offset >= end {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::with_capacity((end - offset) as usize);
+            let mut cursor = 0u64;
+            for part in &manifest.chunks {
+                let part_end = cursor.saturating_add(part.len);
+                if part_end <= offset {
+                    cursor = part_end;
+                    continue;
+                }
+                if cursor >= end {
+                    break;
+                }
+                let chunk_id = ContentId::parse(&part.id)?;
+                let mut file = fs::File::open(self.chunk_path_for(&chunk_id))?;
+                let within_start = offset.saturating_sub(cursor);
+                let within_end = part.len.min(end - cursor);
+                file.seek(SeekFrom::Start(within_start))?;
+                let want = (within_end - within_start) as usize;
+                let mut bytes = Vec::with_capacity(want);
+                file.take(want as u64).read_to_end(&mut bytes)?;
+                out.extend_from_slice(&bytes);
+                cursor = part_end;
+            }
+            return Ok(out);
+        }
         let mut file = fs::File::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::with_capacity(length as usize);
@@ -238,13 +709,30 @@ impl ContentStore {
     /// of the same bytes, keyed by the same digest: which one answers is not a
     /// fact any caller needs to know.
     pub fn get(&self, id: &ContentId) -> Result<Vec<u8>, VfsError> {
-        if let Some(bytes) = self.read(&self.path_for(id))? {
-            return Ok(bytes);
+        let Some(path) = self.object_path(id) else {
+            return Err(VfsError::NotHydrated(id.to_string()));
+        };
+        if let Some(manifest) = read_manifest_at(&path)? {
+            let mut out = Vec::with_capacity(usize::try_from(manifest.size).unwrap_or(0));
+            let mut hasher = blake3::Hasher::new();
+            for part in &manifest.chunks {
+                let chunk_id = ContentId::parse(&part.id)?;
+                let bytes = fs::read(self.chunk_path_for(&chunk_id))?;
+                if bytes.len() as u64 != part.len || ContentId::from_bytes(&bytes) != chunk_id {
+                    return Err(VfsError::InvalidContentId(chunk_id.to_string()));
+                }
+                hasher.update(&bytes);
+                out.extend_from_slice(&bytes);
+            }
+            if out.len() as u64 != manifest.size
+                || ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))? != *id
+            {
+                return Err(VfsError::InvalidContentId(id.to_string()));
+            }
+            return Ok(out);
         }
-        match self.legacy_path_for(id) {
-            Some(path) => self
-                .read(&path)?
-                .ok_or_else(|| VfsError::NotHydrated(id.to_string())),
+        match self.read(&path)? {
+            Some(bytes) => Ok(bytes),
             None => Err(VfsError::NotHydrated(id.to_string())),
         }
     }
@@ -255,7 +743,18 @@ impl ContentStore {
     /// anything is a question about existence, and answering it by reading every
     /// object turns a bookkeeping check into the transfer it was meant to avoid.
     pub fn has(&self, id: &ContentId) -> bool {
-        self.path_for(id).is_file() || self.legacy_path_for(id).is_some_and(|path| path.is_file())
+        let Some(path) = self.object_path(id) else {
+            return false;
+        };
+        match read_manifest_at(&path) {
+            Ok(Some(manifest)) => manifest.chunks.iter().all(|part| {
+                ContentId::parse(&part.id)
+                    .map(|chunk| self.chunk_path_for(&chunk).is_file())
+                    .unwrap_or(false)
+            }),
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// The bytes at `path`, or `None` when nothing is there.
@@ -303,6 +802,7 @@ impl ContentStore {
         Ok(roots)
     }
 
+    #[allow(dead_code)]
     pub fn forget_root(&self, root: &Path) -> Result<(), VfsError> {
         match fs::remove_file(self.root_marker(root)) {
             Ok(()) => Ok(()),
@@ -321,6 +821,7 @@ impl ContentStore {
     /// The caller owns the scope of `reachable`. Content is shared, so collecting
     /// against one root's namespace would delete what every other root points at:
     /// the set has to cover the machine.
+    #[allow(dead_code)]
     pub fn gc<'a>(
         &self,
         reachable: impl IntoIterator<Item = &'a ContentId>,

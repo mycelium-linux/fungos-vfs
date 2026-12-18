@@ -8,9 +8,11 @@
 use std::{
     collections::HashMap,
     ffi::{CString, OsStr},
+    fs::{self, File, OpenOptions},
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -234,6 +236,8 @@ fn run() -> anyhow::Result<()> {
         bail!("mount point is not a directory: {}", cli.mount.display());
     }
 
+    let hydrator: Option<Arc<dyn Hydrator + Send + Sync>> =
+        hydrator.map(|hydrator| hydrator as Arc<dyn Hydrator + Send + Sync>);
     let fs = FungosFs::new_with_auth(vfs, hydrator, auth_context, authorizer);
     #[allow(unused_mut)]
     let mut options = vec![
@@ -285,7 +289,7 @@ fn slice_range(bytes: &[u8], offset: u64, size: u32) -> Vec<u8> {
 
 struct State {
     vfs: Vfs,
-    hydrator: Option<Arc<UnibusHydrator>>,
+    hydrator: Option<Arc<dyn Hydrator + Send + Sync>>,
     /// The store generation this mount issues handles and inode generations
     /// under. Captured once: it cannot move while this mount is serving.
     generation: u64,
@@ -303,6 +307,9 @@ struct State {
     change_checked: Instant,
     /// Digests already verified for an unchanged CAS object identity.
     verified_objects: HashMap<ContentId, ObjectIdentity>,
+    /// Cross-process lock/slot directory shared by every mount on this CAS.
+    hydration_lock_dir: PathBuf,
+    hydration_slots: usize,
     /// Authorization context is checked before every cached/range/content read.
     auth_context: AccessContext,
     authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
@@ -310,19 +317,20 @@ struct State {
 
 impl State {
     #[cfg(test)]
-    fn new(vfs: Vfs, hydrator: Option<Arc<UnibusHydrator>>) -> Self {
+    fn new(vfs: Vfs, hydrator: Option<Arc<dyn Hydrator + Send + Sync>>) -> Self {
         let context = AccessContext::local(vfs.namespace());
         Self::new_with_auth(vfs, hydrator, context, Arc::new(LocalOwnerAuthorizer))
     }
 
     fn new_with_auth(
         vfs: Vfs,
-        hydrator: Option<Arc<UnibusHydrator>>,
+        hydrator: Option<Arc<dyn Hydrator + Send + Sync>>,
         auth_context: AccessContext,
         authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
     ) -> Self {
         let generation = vfs.generation();
         let change_cursor = vfs_latest_change_id(&vfs);
+        let hydration_lock_dir = vfs.hydration_lock_dir();
         let mut state = Self {
             vfs,
             hydrator,
@@ -337,6 +345,12 @@ impl State {
             change_cursor,
             change_checked: Instant::now(),
             verified_objects: HashMap::new(),
+            hydration_lock_dir,
+            hydration_slots: std::env::var("FUNGOS_VFS_HYDRATION_SLOTS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(4)
+                .max(1),
             auth_context,
             authorizer,
         };
@@ -587,8 +601,9 @@ impl State {
             return Ok(None);
         };
         if self.verified_objects.get(content_id) != Some(&identity) {
-            let bytes = self.vfs.content(content_id)?;
-            if ContentId::from_bytes(&bytes) != *content_id {
+            // Stream the hash instead of materialising a large object just to
+            // prove it is still the same immutable CID.
+            if !self.vfs.verify_content(content_id)? {
                 self.verified_objects.remove(content_id);
                 return Ok(None);
             }
@@ -605,6 +620,69 @@ impl State {
     /// local copy, never unverified network bytes.
     fn hydrating_error(&self) -> VfsError {
         VfsError::NotHydrated("no local verified copy and no hydrator".into())
+    }
+
+    /// Admit and publish a cold object through the bounded native path.
+    ///
+    /// The mount mutex serialises in-process work; a CID-specific file lock and a
+    /// fixed set of flock slots bound cross-process work. The hydrator writes a
+    /// CID-specific staging file, resuming a prior prefix, and the VFS publishes
+    /// only after the whole digest verifies.
+    fn ensure_hydrated(
+        &mut self,
+        path: &str,
+        content_id: &ContentId,
+        size: u64,
+    ) -> Result<ObjectIdentity, VfsError> {
+        if let Some(identity) = self.vfs.content_identity(content_id)
+            && self.verified_objects.get(content_id) == Some(&identity)
+        {
+            return Ok(identity);
+        }
+        // Admission happens before any network bytes. Dirty, pinned, leased and
+        // last-durable content are protected by the VFS policy.
+        self.vfs.ensure_storage_headroom(size)?;
+        let _lock =
+            acquire_hydration_lock(&self.hydration_lock_dir, content_id, self.hydration_slots)?;
+        if let Some(identity) = self.vfs.content_identity(content_id) {
+            if self.verified_objects.get(content_id) == Some(&identity)
+                || self.vfs.verify_content(content_id)?
+            {
+                self.verified_objects.insert(content_id.clone(), identity);
+                return Ok(identity);
+            }
+        }
+        let Some(hydrator) = self.hydrator.clone() else {
+            return Err(self.hydrating_error());
+        };
+        let staged = self.vfs.staging_path_for(content_id)?;
+        if let Some(free) = available_bytes(staged.parent().unwrap_or_else(|| Path::new("."))) {
+            let policy = self.vfs.storage_policy();
+            let reserve = policy
+                .reserved_staging_bytes
+                .saturating_add(64 * 1024 * 1024);
+            if free < size.saturating_add(reserve) {
+                return Err(VfsError::StorageBackpressure {
+                    used: self.vfs.held_bytes()?,
+                    requested: size,
+                    limit: free,
+                    low: 0,
+                    reserved: reserve,
+                    detail: "staging filesystem has insufficient free space".into(),
+                });
+            }
+        }
+        if let Err(error) = hydrator.fetch_to_path(path, content_id, size, &staged) {
+            // Keep the partial file: a later attempt resumes it. Do not publish.
+            return Err(error);
+        }
+        self.vfs.hydrate_staged(path, &staged, content_id)?;
+        let identity = self
+            .vfs
+            .content_identity(content_id)
+            .ok_or_else(|| VfsError::NotHydrated(content_id.to_string()))?;
+        self.verified_objects.insert(content_id.clone(), identity);
+        Ok(identity)
     }
 
     fn content_for(
@@ -683,10 +761,16 @@ impl State {
         {
             return Ok(bytes);
         }
-        let bytes = self
-            .content_for(&handle.path, &content_id, size_hint)
+        // Cold miss: stage and verify the whole object on disk, then return the
+        // requested range from the published immutable object. Never return
+        // unverified provider bytes.
+        self.ensure_hydrated(&handle.path, &content_id, size_hint)
             .map_err(|error| errno(&error))?;
-        Ok(slice_range(&bytes, offset, size))
+        let bytes = self
+            .local_range(&content_id, offset, size)
+            .map_err(|error| errno(&error))?
+            .ok_or(Errno::EIO)?;
+        Ok(bytes)
     }
 
     /// Invalidate only the directories named by the durable change cursor.
@@ -844,7 +928,7 @@ struct FungosFs {
 impl FungosFs {
     fn new_with_auth(
         vfs: Vfs,
-        hydrator: Option<Arc<UnibusHydrator>>,
+        hydrator: Option<Arc<dyn Hydrator + Send + Sync>>,
         auth_context: AccessContext,
         authorizer: Arc<dyn VfsAuthorizer + Send + Sync>,
     ) -> Self {
@@ -912,12 +996,15 @@ fn errno(error: &VfsError) -> Errno {
         // than retry the mount operation, and say so instead of reporting the
         // file as gone or corrupt.
         VfsError::SnapshotRefused { .. } => Errno::EBUSY,
+        VfsError::StorageBackpressure { .. } => Errno::ENOSPC,
+        VfsError::RetirementRefused { .. } => Errno::EBUSY,
         // Unreadable store metadata is an I/O-class failure, not a policy one.
         VfsError::CorruptMeta { .. } => Errno::EIO,
         // The store has no higher generation to issue. Unrecoverable state,
         // not contention: EIO so a client does not retry an operation that can
         // never succeed.
         VfsError::GenerationExhausted => Errno::EIO,
+        VfsError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => Errno::ENOSPC,
         VfsError::RoleMismatch { .. } | VfsError::Io(_) | VfsError::Sql(_) => Errno::EIO,
     }
 }
@@ -1655,6 +1742,64 @@ impl Filesystem for FungosFs {
     }
 }
 
+fn available_bytes(path: &Path) -> Option<u64> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+struct HydrationLock {
+    _cid: File,
+    _slot: File,
+}
+
+fn lock_file(path: &Path) -> Result<File, VfsError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+
+fn flock(file: &File, operation: i32) -> Result<(), VfsError> {
+    let rc = unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(file), operation) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(VfsError::Io(std::io::Error::last_os_error()))
+    }
+}
+
+/// One CID lock (cross-process) plus one bounded global slot (cross-process).
+fn acquire_hydration_lock(
+    directory: &Path,
+    content_id: &ContentId,
+    slots: usize,
+) -> Result<HydrationLock, VfsError> {
+    fs::create_dir_all(directory)?;
+    let cid_path = directory.join(format!("cid-{}.lock", content_id.hex()));
+    let cid = lock_file(&cid_path)?;
+    flock(&cid, libc::LOCK_EX)?;
+    loop {
+        for index in 0..slots.max(1) {
+            let slot = lock_file(&directory.join(format!("slot-{index}.lock")))?;
+            if flock(&slot, libc::LOCK_EX | libc::LOCK_NB).is_ok() {
+                return Ok(HydrationLock {
+                    _cid: cid,
+                    _slot: slot,
+                });
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn parent_path(path: &str) -> Option<String> {
     path.rsplit_once('/').map(|(parent, _)| parent.to_string())
 }
@@ -2083,5 +2228,212 @@ mod tests {
         let mut state = State::new(vfs, None);
         let ino = state.ino_for("cached/doc.md", false);
         assert_eq!(state.read_at(ino, 0, 8), Err(Errno::EIO));
+    }
+
+    #[test]
+    fn storage_backpressure_maps_to_enospc() {
+        let error = VfsError::StorageBackpressure {
+            used: 10,
+            requested: 2,
+            limit: 8,
+            low: 4,
+            reserved: 2,
+            detail: "test".into(),
+        };
+        assert_eq!(errno(&error), Errno::ENOSPC);
+    }
+
+    struct FakeHydrator {
+        bytes: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+        fail_first: std::sync::atomic::AtomicBool,
+    }
+
+    impl Hydrator for FakeHydrator {
+        fn fetch(
+            &self,
+            _path: &str,
+            _content_id: &ContentId,
+            _size: u64,
+        ) -> Result<Vec<u8>, VfsError> {
+            panic!("FUSE cold read must use fetch_to_path, not fetch")
+        }
+
+        fn fetch_to_path(
+            &self,
+            _path: &str,
+            _content_id: &ContentId,
+            _size: u64,
+            destination: &Path,
+        ) -> Result<(), VfsError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(destination)?;
+            use std::io::{Seek, SeekFrom, Write};
+            let mut have = file.metadata()?.len() as usize;
+            if have > self.bytes.len() {
+                file.set_len(0)?;
+                have = 0;
+            }
+            if self
+                .fail_first
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let end = (have + self.bytes.len() / 2).min(self.bytes.len());
+                file.seek(SeekFrom::Start(have as u64))?;
+                file.write_all(&self.bytes[have..end])?;
+                file.sync_all()?;
+                return Err(VfsError::Transport(
+                    "interrupted after partial staging".into(),
+                ));
+            }
+            file.seek(SeekFrom::Start(have as u64))?;
+            file.write_all(&self.bytes[have..])?;
+            file.sync_all()?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cold_read_stages_on_disk_resumes_and_serves_only_verified_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..2 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        let id = ContentId::from_bytes(&bytes);
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.register_placeholder(
+            "large.bin",
+            id.clone(),
+            bytes.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        vfs.begin_generation().unwrap();
+        let hydrator = Arc::new(FakeHydrator {
+            bytes: bytes.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_first: std::sync::atomic::AtomicBool::new(true),
+        });
+        let mut state = State::new(vfs, Some(hydrator.clone()));
+        let ino = state.ino_for("large.bin", false);
+        let fh = state.open_handle(ino, false).unwrap();
+        let handle = state.accept(fh).unwrap().clone();
+        assert_eq!(state.pinned_read(&handle, 0, 64), Err(Errno::EIO));
+        assert_eq!(hydrator.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            state.vfs.file("large.bin").unwrap().unwrap().hydration,
+            fungos_vfs::Hydration::Placeholder
+        );
+
+        assert_eq!(
+            state.pinned_read(&handle, 100, 64).unwrap(),
+            bytes[100..164]
+        );
+        assert_eq!(hydrator.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            state.vfs.file("large.bin").unwrap().unwrap().hydration,
+            fungos_vfs::Hydration::Present
+        );
+        assert_eq!(state.vfs.get("large.bin").unwrap(), bytes);
+    }
+
+    #[test]
+    fn pressure_is_refused_before_a_cold_network_fetch() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = vec![9u8; 4096];
+        let id = ContentId::from_bytes(&bytes);
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.register_placeholder(
+            "big.bin",
+            id.clone(),
+            bytes.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        vfs.begin_generation().unwrap();
+        let mut policy = vfs.storage_policy();
+        policy.max_cache_bytes = 10;
+        policy.high_watermark_bytes = 10;
+        policy.low_watermark_bytes = 0;
+        policy.reserved_dirty_bytes = 0;
+        policy.reserved_staging_bytes = 0;
+        policy.keep_recent_ms = 0;
+        vfs.set_storage_policy(policy);
+        let hydrator = Arc::new(FakeHydrator {
+            bytes: bytes.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_first: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut state = State::new(vfs, Some(hydrator.clone()));
+        let ino = state.ino_for("big.bin", false);
+        let fh = state.open_handle(ino, false).unwrap();
+        let handle = state.accept(fh).unwrap().clone();
+        assert_eq!(state.pinned_read(&handle, 0, 8), Err(Errno::ENOSPC));
+        assert_eq!(hydrator.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            state.vfs.file("big.bin").unwrap().unwrap().hydration,
+            fungos_vfs::Hydration::Placeholder
+        );
+    }
+
+    #[test]
+    fn corrupt_staged_bytes_are_not_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = vec![3u8; 4096];
+        let wrong = vec![4u8; 4096];
+        let id = ContentId::from_bytes(&bytes);
+        let mut vfs =
+            Vfs::open_with(temp.path(), NodeRole::Full, Some(&temp.path().join("cas"))).unwrap();
+        vfs.register_placeholder(
+            "bad.bin",
+            id.clone(),
+            bytes.len() as u64,
+            "application/octet-stream",
+        )
+        .unwrap();
+        vfs.begin_generation().unwrap();
+        let hydrator = Arc::new(FakeHydrator {
+            bytes: wrong,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_first: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut state = State::new(vfs, Some(hydrator));
+        let ino = state.ino_for("bad.bin", false);
+        let fh = state.open_handle(ino, false).unwrap();
+        let handle = state.accept(fh).unwrap().clone();
+        assert_eq!(state.pinned_read(&handle, 0, 8), Err(Errno::EIO));
+        assert_eq!(
+            state.vfs.file("bad.bin").unwrap().unwrap().hydration,
+            fungos_vfs::Hydration::Placeholder
+        );
+        assert!(!state.vfs.verify_content(&id).unwrap());
+    }
+
+    #[test]
+    fn hydration_slots_bound_concurrent_holders() {
+        let temp = tempfile::tempdir().unwrap();
+        let first =
+            acquire_hydration_lock(temp.path(), &ContentId::from_bytes(b"first"), 1).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = temp.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let _second =
+                acquire_hydration_lock(&dir, &ContentId::from_bytes(b"second"), 1).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(first);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_real_full_disk_error_maps_to_enospc() {
+        let error = VfsError::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, "full"));
+        assert_eq!(errno(&error), Errno::ENOSPC);
     }
 }

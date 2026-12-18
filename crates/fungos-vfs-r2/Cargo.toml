@@ -12,11 +12,17 @@ fungos-vfs = { path = "../.." }
 clap = { version = "4", features = ["derive"] }
 # `ring` is already in the tree through rustls: SigV4 is SHA-256 and HMAC-SHA256,
 # and both are there rather than in a second crypto dependency.
+blake3 = "1"
 ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = [
     "blocking",
     "rustls",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "fungos-vfs-r2-provider"

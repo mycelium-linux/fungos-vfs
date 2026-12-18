@@ -32,11 +32,13 @@
 //! [`crate::MESSAGE_VERSION`] are separate numbers so the two never get confused
 //! for one another.
 
+use std::{io::Write as _, time::Duration};
+
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    ApplyOutcome, SessionId, SnapshotEntry, SnapshotKind, SnapshotStaging, SyncCursor,
+    ApplyOutcome, ContentId, SessionId, SnapshotEntry, SnapshotKind, SnapshotStaging, SyncCursor,
     SyncResponse, TransferReport, Vfs, VfsError,
 };
 
@@ -47,6 +49,20 @@ use crate::{
 /// is deliberately sent as version 3, so an older store refuses it instead of
 /// silently sending bytes the requester did not ask for.
 pub const STREAM_VERSION: u16 = 3;
+
+/// Content chunk size for the streamed-entry extension.
+///
+/// The extension is requested by a field the legacy decoder ignores, so a new
+/// client can still read a whole-entry answer from an old store. Chunks bound
+/// the sender and receiver to this size even when one file is hundreds of MiB.
+pub const STREAM_CHUNK_BYTES: u32 = 256 * 1024;
+
+/// How long one frame read or write may make no progress before it is abandoned.
+///
+/// This is deliberately per frame, not per session: a 337 MiB transfer makes
+/// progress for minutes, while a peer that has actually stopped is still
+/// noticed within one idle window.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The previous framed format. It has no `content` field and always carries
 /// content, which is why metadata-only must not negotiate down to it.
@@ -60,10 +76,11 @@ fn wants_content() -> bool {
 /// The largest single frame this format will send or accept.
 ///
 /// The old carrier capped one whole message, which meant a snapshot was capped at
-/// roughly half this once its content was hex encoded. Now the cap applies to one
-/// entry, so the size that matters is the largest file in the store rather than
-/// the size of the store. A frame larger than this is still refused before it is
-/// allocated — the cap moved, it did not disappear.
+/// roughly half this once its content was hex encoded. A legacy entry frame still
+/// has this ceiling; the chunked extension asks for `KIND_STREAM_ENTRY` plus
+/// bounded `KIND_STREAM_CHUNK` frames, so one file can be larger than this without
+/// an allocation of its size. A frame larger than this is refused before it is
+/// allocated.
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 /// A client's request: what it has seen, and where to continue from.
@@ -72,10 +89,17 @@ const KIND_REQUEST: u8 = 1;
 const KIND_DELTA: u8 = 2;
 /// A snapshot header: everything before the content.
 const KIND_SNAPSHOT: u8 = 3;
-/// One entry: metadata as JSON, content as raw bytes.
+/// One entry: metadata as JSON, content as raw bytes. The legacy whole-entry
+/// path, retained for peers that do not ask for streaming.
 const KIND_ENTRY: u8 = 4;
 /// The last frame of a snapshot transfer, and the commit point.
 const KIND_END: u8 = 5;
+/// Streamed entry metadata: JSON `SnapshotEntry`, followed by chunks.
+const KIND_STREAM_ENTRY: u8 = 6;
+/// A raw content chunk for the preceding streamed entry.
+const KIND_STREAM_CHUNK: u8 = 7;
+/// The end of a streamed entry; the next frame is metadata or the snapshot end.
+const KIND_STREAM_ENTRY_END: u8 = 8;
 
 fn transport(what: &str, error: impl std::fmt::Display) -> VfsError {
     VfsError::Transport(format!("{what}: {error}"))
@@ -104,6 +128,11 @@ pub struct StreamRequest {
     /// request is never allowed to fall back to content.
     #[serde(default = "wants_content")]
     pub content: bool,
+    /// Ask for content as bounded chunks around a metadata frame. Unknown to an
+    /// older store, which ignores it and answers with the legacy whole-entry
+    /// frame; the client accepts either shape.
+    #[serde(default)]
+    pub chunked: bool,
 }
 
 /// A point a snapshot transfer can continue from.
@@ -171,17 +200,21 @@ where
             ),
         ));
     }
-    send.write_all(&length.to_be_bytes())
+    tokio::time::timeout(FRAME_TIMEOUT, send.write_all(&length.to_be_bytes()))
         .await
+        .map_err(|_| transport("send frame length", "no progress for 30s"))?
         .map_err(|error| transport("send frame length", error))?;
-    send.write_all(&[kind])
+    tokio::time::timeout(FRAME_TIMEOUT, send.write_all(&[kind]))
         .await
+        .map_err(|_| transport("send frame", "no progress for 30s"))?
         .map_err(|error| transport("send frame", error))?;
-    send.write_all(body)
+    tokio::time::timeout(FRAME_TIMEOUT, send.write_all(body))
         .await
+        .map_err(|_| transport("send frame", "no progress for 30s"))?
         .map_err(|error| transport("send frame", error))?;
-    send.flush()
+    tokio::time::timeout(FRAME_TIMEOUT, send.flush())
         .await
+        .map_err(|_| transport("send frame", "no progress for 30s"))?
         .map_err(|error| transport("send frame", error))?;
     Ok(u64::from(length) + 4)
 }
@@ -192,8 +225,9 @@ where
     R: AsyncRead + Unpin,
 {
     let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
+    tokio::time::timeout(FRAME_TIMEOUT, recv.read_exact(&mut prefix))
         .await
+        .map_err(|_| transport("read frame length", "no progress for 30s"))?
         .map_err(|error| transport("read frame length", error))?;
     let length = u32::from_be_bytes(prefix) as usize;
     if length == 0 || length > max_frame {
@@ -203,12 +237,14 @@ where
         ));
     }
     let mut kind = [0u8; 1];
-    recv.read_exact(&mut kind)
+    tokio::time::timeout(FRAME_TIMEOUT, recv.read_exact(&mut kind))
         .await
+        .map_err(|_| transport("read frame", "no progress for 30s"))?
         .map_err(|error| transport("read frame", error))?;
     let mut body = vec![0u8; length - 1];
-    recv.read_exact(&mut body)
+    tokio::time::timeout(FRAME_TIMEOUT, recv.read_exact(&mut body))
         .await
+        .map_err(|_| transport("read frame", "no progress for 30s"))?
         .map_err(|error| transport("read frame", error))?;
     Ok((kind[0], body, u64::from(length as u32) + 4))
 }
@@ -260,6 +296,65 @@ fn decode_entry(body: &[u8]) -> Result<(SnapshotEntry, &[u8]), VfsError> {
     Ok((entry, content))
 }
 
+/// A streamed file being written to a CAS-adjacent temporary while it is hashed.
+///
+/// Dropping it before `finish` removes the partial file, so a cut or a bad
+/// chunk never leaves an unreferenced half-object behind under a content name.
+struct StreamedTemp {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    hasher: blake3::Hasher,
+    committed: bool,
+}
+
+impl StreamedTemp {
+    fn new(vfs: &Vfs) -> Result<Self, VfsError> {
+        let path = vfs.blobs.staging_path()?;
+        let file = std::fs::File::create(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            hasher: blake3::Hasher::new(),
+            committed: false,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), VfsError> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| transport("stream entry", "temporary file was already closed"))?;
+        file.write_all(bytes)?;
+        self.hasher.update(bytes);
+        Ok(())
+    }
+
+    fn finish(mut self, vfs: &Vfs, expected: &ContentId) -> Result<(), VfsError> {
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| transport("stream entry", "temporary file was already closed"))?;
+        file.sync_all()?;
+        drop(file);
+        let hasher = std::mem::replace(&mut self.hasher, blake3::Hasher::new());
+        let actual = ContentId::parse(&format!("blake3:{}", hasher.finalize().to_hex()))?;
+        if actual != *expected {
+            return Err(VfsError::InvalidContentId(expected.to_string()));
+        }
+        vfs.blobs.put_verified_file(&self.path, expected)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StreamedTemp {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// The receiving half of a streamed exchange, able to continue after a tear.
 ///
 /// Holds exactly what a reconnect needs and nothing else: the request (so the
@@ -308,6 +403,7 @@ impl PullClient {
                 resume: None,
                 state,
                 content,
+                chunked: content,
             },
             session: None,
             staging: None,
@@ -401,6 +497,104 @@ impl PullClient {
         }
     }
 
+    /// Read one streamed entry: metadata, bounded chunks, and the end marker.
+    ///
+    /// The blob is hashed as it is written to a temporary file, then published
+    /// only after the digest and length match. `SnapshotStaging` receives the
+    /// already-verified content id, so no whole-object buffer is needed here.
+    async fn streamed_entry<R>(
+        &mut self,
+        vfs: &Vfs,
+        recv: &mut R,
+        body: &[u8],
+        max_frame: usize,
+    ) -> Result<u64, VfsError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let entry: SnapshotEntry = serde_json::from_slice(body)
+            .map_err(|error| transport("decode streamed entry", error))?;
+        let content_len = match entry.kind {
+            SnapshotKind::Directory => 0,
+            SnapshotKind::File => entry.size,
+        };
+        if !self.request.content && content_len != 0 {
+            return Err(transport(
+                "read streamed entry",
+                "metadata-only request received content",
+            ));
+        }
+        let is_file = entry.kind == SnapshotKind::File;
+        let mut temp = if is_file && self.request.content {
+            Some(StreamedTemp::new(vfs)?)
+        } else {
+            None
+        };
+        let mut received = 0u64;
+        loop {
+            let (kind, chunk, read) = read_frame(recv, max_frame).await?;
+            self.bytes += read;
+            match kind {
+                KIND_STREAM_CHUNK => {
+                    if !self.request.content {
+                        return Err(transport(
+                            "read streamed entry",
+                            "metadata-only request received a content chunk",
+                        ));
+                    }
+                    received = received.saturating_add(chunk.len() as u64);
+                    if received > content_len {
+                        return Err(transport(
+                            "read streamed entry",
+                            format!(
+                                "entry {} exceeded its {} byte length",
+                                entry.path, content_len
+                            ),
+                        ));
+                    }
+                    if let Some(temp) = temp.as_mut() {
+                        temp.write(&chunk)?;
+                    }
+                }
+                KIND_STREAM_ENTRY_END => break,
+                other => {
+                    return Err(transport(
+                        "read streamed entry",
+                        format!("expected a chunk or entry end, got frame kind {other}"),
+                    ));
+                }
+            }
+        }
+        if received != content_len {
+            return Err(transport(
+                "read streamed entry",
+                format!(
+                    "entry {} carried {received} of {content_len} bytes",
+                    entry.path
+                ),
+            ));
+        }
+        let Some(staging) = self.staging.as_mut() else {
+            return Err(transport("stage entry", "no snapshot is in flight"));
+        };
+        match entry.kind {
+            SnapshotKind::Directory => staging.stage_placeholder(vfs, &entry)?,
+            SnapshotKind::File if self.request.content => {
+                let content_id = entry
+                    .content_id
+                    .clone()
+                    .ok_or_else(|| VfsError::InvalidContentId(entry.path.clone()))?;
+                let temp = temp
+                    .take()
+                    .ok_or_else(|| transport("stage entry", "no temporary file was opened"))?;
+                temp.finish(vfs, &content_id)?;
+                staging.stage_stored(vfs, &entry, received)?;
+            }
+            SnapshotKind::File => staging.stage_placeholder(vfs, &entry)?,
+        }
+        Ok(received)
+    }
+
     async fn snapshot<R>(
         &mut self,
         vfs: &mut Vfs,
@@ -464,6 +658,10 @@ impl PullClient {
                     } else {
                         staging.stage_placeholder(vfs, &entry)?;
                     }
+                    self.applied += 1;
+                }
+                KIND_STREAM_ENTRY => {
+                    received += self.streamed_entry(vfs, recv, &body, max_frame).await?;
                     self.applied += 1;
                 }
                 KIND_END => {
@@ -605,18 +803,61 @@ where
 
     let mut entries = 0u64;
     let mut content_bytes = 0u64;
+    let chunked = with_content && request.chunked;
     for entry in &snapshot.entries[first_entry as usize..] {
-        let content = if with_content {
-            match &entry.content_id {
-                Some(content_id) => vfs.content(content_id)?,
-                None => Vec::new(),
+        if chunked {
+            let body =
+                serde_json::to_vec(entry).map_err(|error| transport("encode entry", error))?;
+            bytes += write_frame(send, max_frame, KIND_STREAM_ENTRY, &body).await?;
+            if entry.kind == SnapshotKind::File {
+                let content_id = entry.content_id.as_ref().ok_or_else(|| {
+                    transport(
+                        "send streamed entry",
+                        format!("file {} has no content id", entry.path),
+                    )
+                })?;
+                // A test or a constrained carrier may advertise a frame limit
+                // below the normal chunk size; never write a chunk that cannot
+                // fit in one frame.
+                let chunk_limit = max_frame.saturating_sub(1).max(1);
+                let chunk_cap = u32::try_from(chunk_limit.min(STREAM_CHUNK_BYTES as usize))
+                    .unwrap_or(STREAM_CHUNK_BYTES)
+                    .max(1);
+                let mut sent = 0u64;
+                while sent < entry.size {
+                    let remaining = entry.size - sent;
+                    let amount =
+                        u32::try_from(remaining.min(u64::from(chunk_cap))).unwrap_or(chunk_cap);
+                    let chunk = vfs.content_range(content_id, sent, amount)?;
+                    if chunk.len() != amount as usize {
+                        return Err(transport(
+                            "send streamed entry",
+                            format!(
+                                "{} returned {} of {amount} bytes at {sent}",
+                                entry.path,
+                                chunk.len()
+                            ),
+                        ));
+                    }
+                    bytes += write_frame(send, max_frame, KIND_STREAM_CHUNK, &chunk).await?;
+                    sent += u64::from(amount);
+                    content_bytes += u64::from(amount);
+                }
             }
+            bytes += write_frame(send, max_frame, KIND_STREAM_ENTRY_END, &[]).await?;
         } else {
-            Vec::new()
-        };
-        content_bytes += content.len() as u64;
-        let body = encode_entry(entry, &content)?;
-        bytes += write_frame(send, max_frame, KIND_ENTRY, &body).await?;
+            let content = if with_content {
+                match &entry.content_id {
+                    Some(content_id) => vfs.content(content_id)?,
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            content_bytes += content.len() as u64;
+            let body = encode_entry(entry, &content)?;
+            bytes += write_frame(send, max_frame, KIND_ENTRY, &body).await?;
+        }
         entries += 1;
     }
     let end = StreamEnd {
@@ -974,6 +1215,7 @@ mod tests {
                 resume: None,
                 state: false,
                 content: false,
+                chunked: false,
             };
             let body = serde_json::to_vec(&request).unwrap();
             write_frame(&mut client_io, MAX_FRAME, KIND_REQUEST, &body)
@@ -1021,15 +1263,35 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_larger_than_a_frame_streams_in_chunks() {
+        const SIZE: usize = 32 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = pair(dir.path());
+        let (mut a, mut b, files) = behind_horizon(a, b, 1, SIZE);
+
+        // The chunked extension must still make progress when the caller's
+        // frame ceiling is smaller than the file; it chooses a smaller chunk.
+        let mut client = PullClient::new(b.sync_cursor().unwrap(), 100);
+        let (served, pulled) =
+            runtime().block_on(exchange(&mut a, &mut client, &mut b, SIZE / 2, None));
+        assert_eq!(pulled.unwrap(), vec![ApplyOutcome::Snapshot]);
+        let served = served.unwrap();
+        let payload: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        assert_eq!(served.content_bytes, payload);
+        assert_eq!(&b.get(&files[0].0).unwrap(), &files[0].1);
+    }
+
+    #[test]
     fn an_entry_larger_than_a_frame_is_refused() {
         const SIZE: usize = 32 * 1024;
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = pair(dir.path());
         let (mut a, mut b, _) = behind_horizon(a, b, 1, SIZE);
 
-        // A frame limit smaller than the one entry: the cap still refuses, it
-        // just refuses per entry now instead of per store.
+        // A legacy peer that did not ask for streaming still has one entry per
+        // frame, so the cap refuses it per entry.
         let mut client = PullClient::new(b.sync_cursor().unwrap(), 100);
+        client.request.chunked = false;
         let (served, pulled) =
             runtime().block_on(exchange(&mut a, &mut client, &mut b, SIZE / 2, None));
         let error = served.unwrap_err();
@@ -1263,6 +1525,7 @@ mod tests {
                 resume: None,
                 state: false,
                 content: true,
+                chunked: false,
             };
             let body = serde_json::to_vec(&request).unwrap();
             write_frame(&mut client_io, MAX_FRAME, KIND_REQUEST, &body)

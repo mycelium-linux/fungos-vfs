@@ -8,6 +8,7 @@ mod anchor;
 pub mod authz;
 mod bus;
 mod carry;
+mod chunk;
 mod cid;
 mod comments;
 mod content;
@@ -20,6 +21,7 @@ pub mod mycelium_authz;
 mod path;
 mod pi;
 mod piece;
+mod placement;
 mod policy;
 mod project;
 mod projector;
@@ -27,6 +29,7 @@ mod provider;
 mod quic;
 mod replica;
 mod session;
+mod storage_policy;
 mod store;
 mod stream;
 mod sync;
@@ -58,7 +61,14 @@ pub use hydrate::Hydrator;
 pub use mycelium_authz::MyceliumGrantAuthorizer;
 pub use path::normalize_path;
 pub use pi::{ImportReport, import as import_pi, import_incremental as import_pi_incremental};
-pub use piece::{Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, empty_have, fetch};
+pub use piece::{
+    FetchPolicy, Have, Manifest, PIECE_SIZE, Piece, PieceError, PieceSource, VerifiedRanges,
+    empty_have, fetch, fetch_multi,
+};
+pub use placement::{
+    GatewayServiceRecord, SelectedGateway, StorageProfile, UploadDestination, UploadJournal,
+    UploadJournalEntry, UploadState, durable_storage_domains, select_gateway,
+};
 pub use policy::{PathClass, PathPolicy};
 pub use project::{ProjectReport, WorktreeRef, attach as attach_project, list as list_projects};
 pub use projector::{Projection, ProjectionReport, Synced, Transcript, to_markdown, to_operator};
@@ -68,12 +78,17 @@ pub use provider::{
 };
 pub use quic::{SyncServer, pull_over_quic, pull_over_quic_with};
 pub use replica::{
-    DiskReplica, Fetched, FetchedRange, Hydrated, Replica, ReplicaConfig, ReplicaSpec, Replicas,
-    Replicated, Stored, config_path as replica_config_path,
+    DiskReplica, Fetched, FetchedRange, Hydrated, MountedDiskReplica, Replica, ReplicaConfig,
+    ReplicaSpec, Replicas, Replicated, Stored, config_path as replica_config_path,
 };
 pub use session::{
     Role, Session, SessionSummary, ToolCall, Turn, Usage, blob_key as session_blob_key,
     record_key as session_record_key,
+};
+pub use storage_policy::{
+    PinPolicy, Placement, PlacementMode, PlacementPolicy, ReadbackReceipt, ScrubObject,
+    ScrubReport, StorageCapability, StorageHealth, StorageKind, UnpinRequest, authorize_unpin,
+    has_independent_receipts, plan_placements, plan_scrub,
 };
 pub use store::ObjectIdentity;
 pub use stream::{MAX_FRAME, PullClient, Resume, STREAM_VERSION, SnapshotHeader, StreamRequest};
@@ -88,9 +103,11 @@ pub use transfer::{
     ingest_dir_with_policy,
 };
 pub use vfs::{
-    CacheEntry, Change, Expect, FileEntry, Hlc, Hydration, LEGACY_STATE_DIR, Lease, LodPolicy,
-    NodeRole, ReplicaReceipt, STATE_DIR, StorageMigration, SyncOp, SyncOpKind, Version, Vfs,
-    VfsError, Writer, migrate_storage, migrate_storage_with_cas,
+    AgeBucket, CacheEntry, CasStats, Change, DEFAULT_GC_GRACE_MS, Expect, FileEntry, GcCandidate,
+    GcOptions, GcReport, Hlc, Hydration, LEGACY_STATE_DIR, Lease, LodPolicy, NodeRole,
+    ReachabilityProof, ReadbackReport, ReplicaReceipt, RetirementReadiness, RootAccounting,
+    STATE_DIR, SizeBucket, StorageMigration, SyncOp, SyncOpKind, Version, Vfs, VfsError, Writer,
+    migrate_storage, migrate_storage_with_cas,
 };
 pub use worktree::{
     ChangePage, CheckoutOptions, CheckoutReport, DEFAULT_LEASE_MS, MaterializeReport, PruneEntry,
