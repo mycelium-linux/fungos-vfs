@@ -8,6 +8,7 @@ mod anchor;
 pub mod authz;
 mod bus;
 mod carry;
+mod chunk;
 mod cid;
 mod comments;
 mod content;
@@ -102,9 +103,11 @@ pub use transfer::{
     ingest_dir_with_policy,
 };
 pub use vfs::{
-    CacheEntry, Change, Expect, FileEntry, Hlc, Hydration, LEGACY_STATE_DIR, Lease, LodPolicy,
-    NodeRole, ReplicaReceipt, RetirementReadiness, STATE_DIR, StorageMigration, SyncOp, SyncOpKind,
-    Version, Vfs, VfsError, Writer, migrate_storage, migrate_storage_with_cas,
+    AgeBucket, CacheEntry, CasStats, Change, DEFAULT_GC_GRACE_MS, Expect, FileEntry, GcCandidate,
+    GcOptions, GcReport, Hlc, Hydration, LEGACY_STATE_DIR, Lease, LodPolicy, NodeRole,
+    ReachabilityProof, ReadbackReport, ReplicaReceipt, RetirementReadiness, RootAccounting,
+    STATE_DIR, SizeBucket, StorageMigration, SyncOp, SyncOpKind, Version, Vfs, VfsError, Writer,
+    migrate_storage, migrate_storage_with_cas,
 };
 pub use worktree::{
     ChangePage, CheckoutOptions, CheckoutReport, DEFAULT_LEASE_MS, MaterializeReport, PruneEntry,
