@@ -56,7 +56,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::OptionalExtension;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ContentId, Expect, GitPointer, Hydration, IngestReport, PathClass, PathPolicy, SyncOpKind, Vfs,
@@ -127,6 +127,10 @@ pub struct RecordOptions {
     /// Carry the commit no remote has, as a bundle, so the far side can be a
     /// checkout rather than a directory of files.
     pub carry: bool,
+    /// Marbles task this worker is advancing, when there is one.
+    pub task: Option<String>,
+    /// Theseus/agent session that produced these uncommitted edits.
+    pub session: Option<String>,
 }
 
 impl RecordOptions {
@@ -136,6 +140,8 @@ impl RecordOptions {
             owner: format!("{actor}:{}", std::process::id()),
             lease_ms: DEFAULT_LEASE_MS,
             carry: true,
+            task: None,
+            session: None,
         }
     }
 }
@@ -155,6 +161,9 @@ pub struct CheckoutReport {
     /// Were the base commit's version, so laying the in-between over them is not
     /// a loss.
     pub replaced: usize,
+    /// Paths the recording deleted, removed from the checkout after the in-between
+    /// was laid down.
+    pub removed: usize,
     /// Bytes of carried commit fetched into this repository first, when it had
     /// never seen the base.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -681,17 +690,43 @@ pub fn checkout(vfs: &mut Vfs, options: &CheckoutOptions) -> Result<CheckoutRepo
     };
 
     let marker = format!("{}/{project}.json", crate::project::PROJECTS_DIR);
-    let bytes = vfs
-        .get(&marker)
-        .with_context(|| format!("no attached project {project:?} here ({marker})"))?;
-    let record: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let namespace = recorded_namespace(&record, &project, &options.name, &options.prefix)?;
+    let marker_bytes = vfs.get(&marker).ok();
+    let fallback_namespace = namespace_for(
+        &options.prefix,
+        Path::new(&project),
+        &options.name,
+        options.name == "main" || options.name == project,
+    );
+    let namespace = match marker_bytes.as_deref() {
+        Some(bytes) => {
+            let record: serde_json::Value = serde_json::from_slice(bytes)?;
+            recorded_namespace(&record, &project, &options.name, &options.prefix)?
+        }
+        None => fallback_namespace.clone(),
+    };
+    let recording = read_recording(vfs, &namespace)?;
+    if marker_bytes.is_none() && recording.is_none() {
+        bail!(
+            "no attached project {project:?} here ({marker}) and no recording sidecar at {}",
+            recording_key(&namespace)
+        );
+    }
 
     let base = match &options.commit {
         Some(commit) => git(path, &["rev-parse", &format!("{commit}^{{commit}}")])?
             .trim()
             .to_string(),
-        None => recorded_head(&record, &namespace)?,
+        None => match marker_bytes.as_deref() {
+            Some(bytes) => {
+                let record: serde_json::Value = serde_json::from_slice(bytes)?;
+                recorded_head(&record, &namespace)?
+            }
+            None => recording
+                .as_ref()
+                .expect("recording exists when marker does not")
+                .base_commit
+                .clone(),
+        },
     };
     // The base may be a commit this machine has never seen: a thread's shallow
     // clone can hold commits no remote has, and a recording carries them as a
@@ -754,8 +789,15 @@ fn checkout_leased(
         .into_iter()
         .filter(|entry| entry.path.starts_with(&needle) && entry.hydration == Hydration::Present)
         .collect();
+    let recording = read_recording(vfs, namespace)?;
+    let deleted = recording
+        .as_ref()
+        .map(|recording| recording.removed.clone())
+        .unwrap_or_default();
+    let staged = recording.as_ref().is_some_and(|recording| recording.staged);
 
     let mut plan: Vec<(String, ContentId, PathBuf)> = Vec::new();
+    let mut remove_plan: Vec<(String, PathBuf)> = Vec::new();
     let mut conflicts = Vec::new();
     let mut report = CheckoutReport {
         name: options.name.clone(),
@@ -794,6 +836,28 @@ fn checkout_leased(
         }
     }
 
+    // A deletion is a namespace absence, so it is not in `entries`. The sidecar
+    // names it; apply it only when the file is still the base's, or when the
+    // caller explicitly asked to replace local work. An untracked file at the
+    // deleted path is not ours to remove.
+    for rel in deleted {
+        let target = options.path.join(&rel);
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                if options.force || is_pristine(&options.path, base, &rel) {
+                    remove_plan.push((rel, target));
+                } else {
+                    conflicts.push(rel);
+                }
+            }
+            Ok(_) => conflicts.push(rel),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", target.display()));
+            }
+        }
+    }
+
     if !conflicts.is_empty() {
         conflicts.sort();
         bail!(
@@ -807,6 +871,21 @@ fn checkout_leased(
 
     for (_rel, content_id, target) in plan {
         place(vfs, &content_id, &target)?;
+    }
+    for (rel, target) in remove_plan {
+        fs::remove_file(&target).with_context(|| format!("removing {}", target.display()))?;
+        report.removed += 1;
+        let _ = rel;
+    }
+    if staged {
+        let Some(entry) = vfs.file(&staged_patch_key(namespace))? else {
+            bail!(
+                "recording for {namespace} says it has staged changes but {} is missing",
+                staged_patch_key(namespace)
+            );
+        };
+        let patch = vfs.content(&entry.content_id)?;
+        apply_staged_patch(&options.path, &patch)?;
     }
 
     // This machine now has a recording of its own: the same address, the same
@@ -1060,6 +1139,207 @@ fn uncommitted(path: &Path) -> Result<bool> {
 ///
 /// Only paths Git reports as differing from the base commit are read. Everything
 /// else is still the commit's tree and costs nothing to leave alone.
+pub const RECORDING_SCHEMA: &str = "fungos.worktree.recording.v1";
+
+/// The durable sidecar that lets a recording be resumed on another placement.
+///
+/// This is namespace state, not a checkout table: it travels under `git/` with the
+/// carried bundle, so an existing VFS sync carries the worker's task/session,
+/// repository identity, base and head. No second Git store is involved.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorktreeRecording {
+    pub schema: String,
+    pub project: String,
+    pub worker: String,
+    pub namespace: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub base_commit: String,
+    pub head: String,
+    /// Paths the recording deleted relative to the base. Present paths travel as
+    /// namespace entries; an absence has no entry of its own, so the sidecar has
+    /// to name it or a checkout on the far side cannot apply the deletion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    /// Whether a staged-index patch travels beside this sidecar. The patch is
+    /// stored as bytes under `staged_patch_key`, so index/worktree divergence is
+    /// preserved instead of only staging the final worktree content.
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub actor: String,
+    pub recorded_at_ms: i64,
+}
+
+/// Where a worker recording's provenance sidecar lives.
+#[must_use]
+pub fn recording_key(namespace: &str) -> String {
+    format!("git/{}/recording.json", namespace.trim_matches('/'))
+}
+
+/// Where a recording's staged-index patch lives. Kept next to the sidecar so a
+/// normal VFS sync carries it without a second Git store.
+#[must_use]
+pub fn staged_patch_key(namespace: &str) -> String {
+    format!("git/{}/staged.patch", namespace.trim_matches('/'))
+}
+
+fn staged_patch(root: &Path) -> Result<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-renames",
+            "--no-ext-diff",
+        ])
+        .output()
+        .with_context(|| format!("reading staged diff in {}", root.display()))?;
+    if !output.status.success() {
+        bail!(
+            "git diff --cached failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn apply_staged_patch(root: &Path, patch: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("applying staged diff in {}", root.display()))?;
+    child
+        .stdin
+        .take()
+        .context("opening git apply stdin")?
+        .write_all(patch)
+        .context("writing staged diff to git apply")?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "git apply --cached failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn recording_identity(namespace: &str) -> (String, String) {
+    let parts: Vec<&str> = namespace.trim_matches('/').split('/').collect();
+    let Some(index) = parts.iter().position(|part| *part == "worktrees") else {
+        let project = parts.last().copied().unwrap_or("project");
+        return (project.to_string(), "main".to_string());
+    };
+    let project = parts
+        .get(index.saturating_sub(1))
+        .copied()
+        .unwrap_or("project");
+    let worker = parts[index + 1..].join("/");
+    (
+        project.to_string(),
+        if worker.is_empty() {
+            "worker".to_string()
+        } else {
+            worker
+        },
+    )
+}
+
+fn write_recording(
+    vfs: &mut Vfs,
+    known: &WorktreeState,
+    report: &RecordReport,
+    options: &RecordOptions,
+) -> Result<String> {
+    let (project, worker) = recording_identity(&known.prefix);
+    let remote = crate::project::git(&known.path, &["remote", "get-url", "origin"])
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let branch = crate::project::git(&known.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && value != "HEAD");
+    let head = report
+        .base_advanced_to
+        .clone()
+        .unwrap_or_else(|| report.base_commit.clone());
+    let removed = overrides(vfs, &known.name)?
+        .into_iter()
+        .filter_map(|(path, entry)| (entry.op == Planned::Remove).then_some(path))
+        .collect();
+    let patch = staged_patch(Path::new(&known.path))?;
+    let recording = WorktreeRecording {
+        schema: RECORDING_SCHEMA.to_string(),
+        project,
+        worker,
+        namespace: known.prefix.clone(),
+        path: known.path.display().to_string(),
+        remote,
+        branch,
+        base_commit: head.clone(),
+        head,
+        removed,
+        staged: !patch.is_empty(),
+        task: options.task.clone(),
+        session: options.session.clone(),
+        actor: vfs.writer().actor.clone(),
+        recorded_at_ms: now_ms(),
+    };
+    let bytes = serde_json::to_vec_pretty(&recording)?;
+    let key = recording_key(&known.prefix);
+    let patch_key = staged_patch_key(&known.prefix);
+    let previous = vfs.worktree().to_string();
+    vfs.set_worktree("");
+    let written = (|| -> Result<()> {
+        if patch.is_empty() {
+            if vfs.file(&patch_key)?.is_some() {
+                vfs.remove(&patch_key)?;
+            }
+        } else {
+            vfs.put(&patch_key, &patch, "text/x-diff", Expect::Any)?;
+        }
+        vfs.put(&key, &bytes, "application/json", Expect::Any)?;
+        Ok(())
+    })();
+    vfs.set_worktree(previous);
+    written?;
+    Ok(key)
+}
+
+fn read_recording(vfs: &Vfs, namespace: &str) -> Result<Option<WorktreeRecording>> {
+    let Some(entry) = vfs.file(&recording_key(namespace))? else {
+        return Ok(None);
+    };
+    let bytes = vfs.content(&entry.content_id)?;
+    let recording: WorktreeRecording = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decode recording sidecar for {namespace}"))?;
+    if recording.schema != RECORDING_SCHEMA {
+        bail!(
+            "unsupported worktree recording schema {} for {namespace}",
+            recording.schema
+        );
+    }
+    Ok(Some(recording))
+}
+
 pub fn record(vfs: &mut Vfs, name: &str, options: &RecordOptions) -> Result<RecordReport> {
     let known = state(vfs, name)?
         .ok_or_else(|| anyhow!("no worktree named {name}; materialize it first"))?;
@@ -1136,6 +1416,7 @@ fn record_leased(
             });
         }
     }
+    write_recording(vfs, known, &report, options)?;
     Ok(report)
 }
 
@@ -2189,7 +2470,148 @@ mod tests {
         let recorded = record(&mut vfs, "wt", &RecordOptions::new("agent")).unwrap();
         assert!(recorded.carried.is_none(), "{recorded:#?}");
         let git_entries = vfs.list("git").unwrap();
-        assert!(git_entries.is_empty(), "{git_entries:#?}");
+        assert!(
+            git_entries
+                .iter()
+                .all(|entry| !entry.path.ends_with(".bundle")),
+            "a commit a remote has needs no bundle: {git_entries:#?}"
+        );
+        assert!(
+            git_entries
+                .iter()
+                .any(|entry| entry.path.ends_with("recording.json")),
+            "the recording sidecar still travels: {git_entries:#?}"
+        );
+    }
+
+    #[test]
+    fn a_recording_sidecar_carries_task_session_and_commit_provenance() {
+        let base = scratch("record-sidecar");
+        let (origin, _) = repository(&base, 3);
+        let (thread, wt) = thread_clone(&base, &origin, false);
+        let mut vfs = open_vfs(&base);
+        crate::project::attach(&mut vfs, &thread, Some("thread"), "projects", false).unwrap();
+        materialize(&mut vfs, &thread, "worker-a", &wt, None, "projects").unwrap();
+        write(&wt.join("src/f002.txt"), &body(2, " (uncommitted)"));
+        let mut options = RecordOptions::new("agent");
+        options.task = Some("task-42".into());
+        options.session = Some("session-7".into());
+        let recorded = record(&mut vfs, "worker-a", &options).unwrap();
+        let state = state(&vfs, "worker-a").unwrap().unwrap();
+        let sidecar: WorktreeRecording =
+            serde_json::from_slice(&vfs.get(&recording_key(&state.prefix)).unwrap()).unwrap();
+        assert_eq!(sidecar.schema, RECORDING_SCHEMA);
+        assert_eq!(sidecar.task.as_deref(), Some("task-42"));
+        assert_eq!(sidecar.session.as_deref(), Some("session-7"));
+        assert_eq!(sidecar.project, "thread");
+        assert_eq!(sidecar.worker, "worker-a");
+        assert_eq!(
+            sidecar.head,
+            recorded
+                .base_advanced_to
+                .clone()
+                .unwrap_or(recorded.base_commit)
+        );
+
+        // The project marker is optional for handoff: the sidecar travels under
+        // git/ and names the same base. Remove the marker and checkout into a
+        // fresh worktree at that base.
+        vfs.remove(".fungos/projects/thread.json").unwrap();
+        let target = thread.join("resume");
+        crate::project::git(
+            &thread,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &target.to_string_lossy(),
+                &sidecar.base_commit,
+            ],
+        )
+        .unwrap();
+        let report = checkout(
+            &mut vfs,
+            &CheckoutOptions {
+                name: "worker-a".into(),
+                path: target.clone(),
+                project: Some("thread".to_string()),
+                prefix: "projects".into(),
+                commit: None,
+                force: false,
+                to_base: true,
+                owner: "agent:resume".into(),
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+        )
+        .unwrap();
+        assert!(report.written >= 1, "{report:#?}");
+        assert_eq!(
+            fs::read(target.join("src/f002.txt")).unwrap(),
+            body(2, " (uncommitted)").as_bytes()
+        );
+    }
+
+    #[test]
+    fn staged_index_state_survives_a_cross_machine_checkout() {
+        let base = scratch("staged-checkout");
+        let (origin, _) = repository(&base, 4);
+        let (thread, wt) = thread_clone(&base, &origin, false);
+        let mut vfs = open_vfs(&base);
+        crate::project::attach(&mut vfs, &thread, Some("thread"), "projects", false).unwrap();
+        materialize(&mut vfs, &thread, "worker-a", &wt, None, "projects").unwrap();
+        write(&wt.join("src/new-staged.txt"), "new staged\n");
+        write(&wt.join("src/file000.txt"), &body(0, " (staged)"));
+        write(&wt.join("src/file001.txt"), &body(1, " (unstaged)"));
+        run(&wt, &["add", "src/new-staged.txt", "src/file000.txt"]);
+        run(&wt, &["rm", "-q", "src/file002.txt"]);
+
+        record(&mut vfs, "worker-a", &RecordOptions::new("agent")).unwrap();
+        let state = state(&vfs, "worker-a").unwrap().unwrap();
+        let sidecar: WorktreeRecording =
+            serde_json::from_slice(&vfs.get(&recording_key(&state.prefix)).unwrap()).unwrap();
+        assert!(sidecar.staged, "recording names the staged patch");
+
+        // No marker: the sidecar travels with git/ and drives the checkout.
+        vfs.remove(".fungos/projects/thread.json").unwrap();
+        let target = thread.join("resume-staged");
+        crate::project::git(
+            &thread,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &target.to_string_lossy(),
+                &sidecar.base_commit,
+            ],
+        )
+        .unwrap();
+        checkout(
+            &mut vfs,
+            &CheckoutOptions {
+                name: "worker-a".into(),
+                path: target.clone(),
+                project: Some("thread".to_string()),
+                prefix: "projects".into(),
+                commit: None,
+                force: false,
+                to_base: true,
+                owner: "agent:resume".into(),
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+        )
+        .unwrap();
+
+        let status = run(&target, &["status", "--porcelain=v1"]);
+        assert!(status.contains("A  src/new-staged.txt"), "{status}");
+        assert!(status.contains("M  src/file000.txt"), "{status}");
+        assert!(status.contains("D  src/file002.txt"), "{status}");
+        assert!(status.contains(" M src/file001.txt"), "{status}");
+        assert_eq!(
+            fs::read(target.join("src/file001.txt")).unwrap(),
+            body(1, " (unstaged)").as_bytes()
+        );
     }
 
     #[test]
@@ -2337,6 +2759,61 @@ mod tests {
         assert_eq!(
             a.get(&format!("{}/src/file003.txt", page.prefix)).unwrap(),
             body(3, " (from b)").into_bytes()
+        );
+    }
+
+    #[test]
+    fn a_second_store_removes_a_file_deleted_in_the_recording() {
+        let base = scratch("handoff-delete");
+        let (repo, _) = repository(&base, 6);
+        let mut a = open_root(&base, "a");
+        let mut b = open_root(&base, "b");
+        b.set_actor("agent-b");
+
+        fs::remove_file(repo.join("src/file004.txt")).unwrap();
+        materialize(&mut a, &repo, "main", &repo, None, "projects").unwrap();
+        let recorded = record(&mut a, "main", &RecordOptions::new("agent-a")).unwrap();
+        assert_eq!(recorded.removed, 1, "{recorded:#?}");
+        crate::attach_project(&mut a, &repo, None, "projects", false).unwrap();
+
+        let request = crate::SyncRequest::new(b.sync_cursor().unwrap(), 500);
+        let response = a.serve_sync(&request).unwrap();
+        b.apply_sync(&response).unwrap();
+
+        let clone = base.join("b-checkout");
+        assert!(
+            std::process::Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&repo)
+                .arg(&clone)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(clone.join("src/file004.txt").exists());
+        let report = checkout(
+            &mut b,
+            &CheckoutOptions {
+                name: "main".to_string(),
+                path: clone.clone(),
+                project: Some("repo".to_string()),
+                prefix: "projects".to_string(),
+                commit: None,
+                force: false,
+                to_base: true,
+                owner: "agent-b:1".to_string(),
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1, "{report:#?}");
+        assert!(
+            !clone.join("src/file004.txt").exists(),
+            "the recording's deletion reached the far side"
+        );
+        assert!(
+            clone.join("src/file000.txt").exists(),
+            "an unrelated base file stays"
         );
     }
 
