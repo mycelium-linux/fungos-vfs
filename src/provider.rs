@@ -77,8 +77,18 @@ pub struct ProviderRequest {
     #[serde(default)]
     pub length: u32,
     /// Total object size, required by a chunked `put-begin`.
-    #[serde(default)]
+    ///
+    /// Omitted when zero: a provider that predates chunked uploads rejects
+    /// unknown fields, and `hello`/`fetch` must still work against it —
+    /// that is the fetch a metadata-only join hydrates through. A real
+    /// `put-begin` carries a nonzero total and is refused by such a
+    /// provider, which is the honest answer for an op it cannot do.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub total: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl ProviderRequest {
@@ -125,7 +135,9 @@ pub struct ProviderReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Bytes already staged by a resumable chunked `put-begin`.
-    #[serde(default)]
+    /// Omitted when zero for the same older-peer reason as
+    /// [`ProviderRequest::total`].
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: u64,
 }
 
@@ -1050,6 +1062,25 @@ mod tests {
 
     fn mirror(dir: &std::path::Path) -> DiskReplica {
         DiskReplica::new("shelf", dir.join("shelf"))
+    }
+
+    #[test]
+    fn hello_and_fetch_omit_total_for_older_providers() {
+        // A provider that predates chunked uploads deny-unknown-fields on
+        // `total`; the introduction and the fetch a placeholder hydrates
+        // through must not carry it. A chunked begin still does.
+        let hello = serde_json::to_string(&ProviderRequest::hello()).unwrap();
+        assert!(!hello.contains("\"total\""), "{hello}");
+        let id = ContentId::from_bytes(b"x");
+        let fetch = serde_json::to_string(&ProviderRequest::range(&id, 0, 64)).unwrap();
+        assert!(!fetch.contains("\"total\""), "{fetch}");
+        let mut begin = ProviderRequest::hello();
+        begin.op = "put-begin".to_owned();
+        begin.total = 10;
+        let begin = serde_json::to_string(&begin).unwrap();
+        assert!(begin.contains("\"total\":10"), "{begin}");
+        let reply = serde_json::to_string(&ProviderReply::default()).unwrap();
+        assert!(!reply.contains("\"offset\""), "{reply}");
     }
 
     #[test]

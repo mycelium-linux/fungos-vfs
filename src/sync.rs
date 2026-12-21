@@ -1474,6 +1474,38 @@ fn table_paths(tx: &Connection, table: &str) -> Result<Vec<String>, VfsError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
 }
 
+/// Build the request a pull sends, whichever bytes it wants.
+///
+/// A store that holds nothing asks for the state: an empty cursor would
+/// otherwise be read as "the whole log", which a store whose writes were all
+/// acknowledged answers with nothing at all. That holds for a metadata-only
+/// join too — the snapshot's entries are installed as placeholders
+/// (path, content id, size, media type; no bytes), and a later `fetch`
+/// hydrates the ones actually opened. Asking only for a delta there was the
+/// gap that left a fresh `--content none` store with just the unacknowledged
+/// tail of the log instead of the namespace.
+///
+/// A store that already holds placeholders also needs the state when content
+/// is requested: its cursor may already cover the metadata-only pull that
+/// created them, so a delta would never carry the missing bytes. A
+/// metadata-only pull from a store that has joined stays a delta, so new
+/// writes still arrive as placeholder ops without re-sending the namespace.
+fn pull_request(
+    cursor: SyncCursor,
+    limit: usize,
+    want_content: bool,
+    has_placeholders: bool,
+) -> SyncRequest {
+    let needs_state = cursor.is_empty() || (want_content && has_placeholders);
+    let mut request = if needs_state {
+        SyncRequest::state(cursor, limit)
+    } else {
+        SyncRequest::new(cursor, limit)
+    };
+    request.content = want_content;
+    request
+}
+
 /// Ask a peer over ssh and apply the answer.
 ///
 /// A carrier, not a protocol: the request and response are the same
@@ -1497,22 +1529,8 @@ pub fn pull_over_ssh(
     limit: usize,
 ) -> Result<(Vec<ApplyOutcome>, TransferReport), VfsError> {
     let cursor = vfs.sync_cursor()?;
-    // A store that holds nothing asks for the state: an empty cursor would
-    // otherwise be read as "the whole log", which a store whose writes were all
-    // acknowledged answers with nothing at all. A store that has placeholders
-    // also needs the state when content is requested: its cursor may already
-    // cover the metadata-only pull that created them, so a delta would never
-    // carry the missing bytes.
-    // A state/snapshot carries no placeholder semantics, so only ask for it
-    // when bytes are wanted. Metadata-only pulls use the delta path; a later
-    // content pull sees the placeholders and asks for state.
-    let needs_state = want_content && (cursor.is_empty() || !vfs.placeholders("")?.is_empty());
-    let mut request = if needs_state {
-        SyncRequest::state(cursor, limit)
-    } else {
-        SyncRequest::new(cursor, limit)
-    };
-    request.content = want_content;
+    let has_placeholders = want_content && !cursor.is_empty() && !vfs.placeholders("")?.is_empty();
+    let request = pull_request(cursor, limit, want_content, has_placeholders);
     // The peer opens its root in the role that root was created with, and the
     // two ends do not have to agree: a full store pulling from a laptop's cache
     // copy is the ordinary case, and it fails if both are told `full`.
@@ -1821,6 +1839,96 @@ mod tests {
             !b.sync_cursor().unwrap().is_empty(),
             "taking the state is a reading: every later answer can be a delta"
         );
+    }
+
+    #[test]
+    fn a_metadata_only_join_asks_for_state_and_installs_placeholders() {
+        // The edge join: a fresh cache store pulling `--content none` from a
+        // peer whose writes were all acknowledged. The request must ask for
+        // the state with content off, the answer must carry no bytes, and
+        // every entry must land as a placeholder that a later fetch hydrates.
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Vfs::open_with(
+            dir.path().join("a"),
+            NodeRole::Full,
+            Some(&dir.path().join("cas-a")),
+        )
+        .unwrap();
+        let mut b = Vfs::open_with(
+            dir.path().join("b"),
+            NodeRole::Cache,
+            Some(&dir.path().join("cas-b")),
+        )
+        .unwrap();
+        a.put("notes/one.md", b"one", "text/markdown", Expect::Any)
+            .unwrap();
+        a.put(
+            "brand/logo.bin",
+            b"\x00\x01\x02",
+            "application/octet-stream",
+            Expect::Any,
+        )
+        .unwrap();
+        let queued: Vec<i64> = a.pending(100).unwrap().iter().map(|op| op.id).collect();
+        a.ack(&queued).unwrap();
+
+        let request = pull_request(b.sync_cursor().unwrap(), 100, false, false);
+        assert!(request.state, "an empty store asks for the state");
+        assert!(!request.content, "and asks for no bytes with it");
+
+        let response = a.serve_sync(&request).unwrap();
+        let snapshot = response.snapshot.as_ref().expect("state, not a delta");
+        assert_eq!(snapshot.entries.len(), 2);
+        assert!(response.content.is_empty(), "no content bytes on the wire");
+        assert_eq!(
+            b.apply_sync_with(&response, true).unwrap(),
+            vec![ApplyOutcome::Snapshot]
+        );
+
+        let placeholders = b.placeholders("").unwrap();
+        assert_eq!(placeholders.len(), 2, "the whole namespace, as names");
+        let entry = b.file("notes/one.md").unwrap().unwrap();
+        assert_eq!(entry.hydration, Hydration::Placeholder);
+        assert_eq!(entry.size, 3);
+        assert_eq!(entry.media_type, "text/markdown");
+        assert!(matches!(
+            b.get("notes/one.md"),
+            Err(VfsError::NotHydrated(_))
+        ));
+
+        // Hydrate-on-fetch: the bytes a replica would return fill the entry.
+        b.hydrate("notes/one.md", b"one").unwrap();
+        assert_eq!(b.get("notes/one.md").unwrap(), b"one");
+        assert_eq!(
+            b.file("notes/one.md").unwrap().unwrap().hydration,
+            Hydration::Present
+        );
+        assert_eq!(b.placeholders("").unwrap().len(), 1);
+
+        // The join is a reading: the next metadata pull is a delta, and a
+        // content pull still asks for state to fill the remaining placeholder.
+        let cursor = b.sync_cursor().unwrap();
+        assert!(!cursor.is_empty());
+        let delta = pull_request(cursor.clone(), 100, false, true);
+        assert!(!delta.state && !delta.content);
+        let fill = pull_request(cursor, 100, true, true);
+        assert!(fill.state && fill.content);
+    }
+
+    #[test]
+    fn pull_request_state_matrix() {
+        let empty = SyncCursor::new();
+        let mut joined = SyncCursor::new();
+        joined.observe("store-a", Hlc { ms: 1, counter: 0 });
+        // Fresh store: state either way.
+        assert!(pull_request(empty.clone(), 100, true, false).state);
+        assert!(pull_request(empty, 100, false, false).state);
+        // Joined, no placeholders: delta either way.
+        assert!(!pull_request(joined.clone(), 100, true, false).state);
+        assert!(!pull_request(joined.clone(), 100, false, false).state);
+        // Joined with placeholders: only a content pull re-asks for state.
+        assert!(pull_request(joined.clone(), 100, true, true).state);
+        assert!(!pull_request(joined, 100, false, true).state);
     }
 
     #[test]
