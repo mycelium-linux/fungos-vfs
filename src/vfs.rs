@@ -3208,15 +3208,15 @@ impl Vfs {
         let mut incoming_files = 0usize;
         let mut incoming_bytes = 0u64;
         let incoming = self.blobs.data_dir().join(INCOMING);
-        if incoming.is_dir() {
-            if let Ok(entries) = std_fs::read_dir(&incoming) {
-                for entry in entries.flatten() {
-                    if let Ok(metadata) = entry.metadata()
-                        && metadata.is_file()
-                    {
-                        incoming_files += 1;
-                        incoming_bytes = incoming_bytes.saturating_add(metadata.len());
-                    }
+        if incoming.is_dir()
+            && let Ok(entries) = std_fs::read_dir(&incoming)
+        {
+            for entry in entries.flatten() {
+                if let Ok(metadata) = entry.metadata()
+                    && metadata.is_file()
+                {
+                    incoming_files += 1;
+                    incoming_bytes = incoming_bytes.saturating_add(metadata.len());
                 }
             }
         }
@@ -3680,11 +3680,11 @@ impl Vfs {
             reachable_object_bytes = reachable_object_bytes.saturating_add(entry.file_bytes);
             unique_reachable_logical_bytes =
                 unique_reachable_logical_bytes.saturating_add(entry.logical_bytes);
-            if entry.is_manifest {
-                if let Some(manifest) = self.blobs.manifest_for(id)? {
-                    for part in manifest.chunks {
-                        reachable_chunk_ids.insert(ContentId::parse(&part.id)?);
-                    }
+            if entry.is_manifest
+                && let Some(manifest) = self.blobs.manifest_for(id)?
+            {
+                for part in manifest.chunks {
+                    reachable_chunk_ids.insert(ContentId::parse(&part.id)?);
                 }
             }
         }
