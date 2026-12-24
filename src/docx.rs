@@ -96,8 +96,10 @@ impl Docx {
             zip::ZipArchive::new(Cursor::new(bytes)).context("reading the docx container")?;
         let mut report = ReadReport::default();
         for index in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(index) {
-                report.parts.push(entry.name().to_owned());
+            if let Ok(entry) = archive.by_index(index)
+                && let Ok(name) = entry.name()
+            {
+                report.parts.push(name.into_owned());
             }
         }
         let mut body = String::new();
