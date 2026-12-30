@@ -2633,11 +2633,18 @@ impl Vfs {
     ///
     /// This is the duplicate check: a sender that retries, or a second path
     /// delivering the same op, must not apply a write twice.
-    pub(crate) fn mark_applied(&self, store: &str, hlc: Hlc) -> Result<usize, VfsError> {
+    pub(crate) fn mark_applied(
+        &self,
+        store: &str,
+        origin: &str,
+        hlc: Hlc,
+    ) -> Result<usize, VfsError> {
+        // Record the op's real origin. Writing the store here (the old
+        // behaviour) is what later reads back as a legacy wildcard receipt.
         self.db
             .execute(
                 "INSERT OR IGNORE INTO applied(store,origin,hlc_ms,hlc_counter) VALUES(?1,?2,?3,?4)",
-                params![store, store, hlc.ms, i64::from(hlc.counter)],
+                params![store, origin, hlc.ms, i64::from(hlc.counter)],
             )
             .map_err(VfsError::from)
     }
@@ -2739,19 +2746,28 @@ impl Vfs {
         let mut cursor = crate::SyncCursor::new();
         let mut statement = self
             .db
-            .prepare("SELECT store, hlc_ms, hlc_counter FROM applied")?;
+            .prepare("SELECT store, origin, hlc_ms, hlc_counter FROM applied")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
                 Hlc {
-                    ms: row.get(1)?,
-                    counter: row.get::<_, i64>(2)? as u32,
+                    ms: row.get(2)?,
+                    counter: row.get::<_, i64>(3)? as u32,
                 },
             ))
         })?;
         for row in rows {
-            let (origin, hlc) = row?;
-            cursor.observe(&origin, hlc);
+            let (store, origin, hlc) = row?;
+            if origin == store {
+                // Legacy receipt: origin was never recorded, so this is the
+                // one place a bare-store wildcard is still produced. It can
+                // only over-claim ops at or below a clock this store really
+                // did apply from somewhere; new receipts are origin-scoped.
+                cursor.observe(&store, hlc);
+            } else {
+                cursor.observe_origin(&store, &origin, hlc);
+            }
         }
         Ok(cursor)
     }
@@ -2990,12 +3006,20 @@ impl Vfs {
     }
 
     pub fn pending(&self, limit: usize) -> Result<Vec<SyncOp>, VfsError> {
+        self.pending_page(0, limit)
+    }
+
+    pub(crate) fn pending_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<SyncOp>, VfsError> {
         let mut statement = self.db.prepare(
             "SELECT id,op,path,version,content_id,created_at_ms,actor,origin,
                     hlc_ms,hlc_counter,base_content_id,worktree,store
-             FROM sync_queue ORDER BY hlc_ms, hlc_counter, id LIMIT ?1",
+             FROM sync_queue ORDER BY hlc_ms, hlc_counter, id LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = statement.query_map(params![limit as i64], |row| {
+        let rows = statement.query_map(params![limit as i64, offset as i64], |row| {
             let op: String = row.get(1)?;
             Ok(SyncOp {
                 id: row.get(0)?,

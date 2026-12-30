@@ -737,6 +737,18 @@ impl ContentStore {
         }
     }
 
+    /// How many bytes a content id names, from metadata alone. Sync
+    /// budgeting needs sizes for a whole delta before reading any of it;
+    /// answering by reading every object is the OOM this exists to avoid.
+    pub fn size(&self, id: &ContentId) -> Option<u64> {
+        let path = self.object_path(id)?;
+        match read_manifest_at(&path) {
+            Ok(Some(manifest)) => Some(manifest.size),
+            Ok(None) => std::fs::metadata(&path).ok().map(|meta| meta.len()),
+            Err(_) => None,
+        }
+    }
+
     /// Whether these bytes are already filed, without reading them back.
     ///
     /// Distinct from [`Self::get`] on purpose: deciding whether a write costs

@@ -66,8 +66,18 @@ const SNAPSHOT_ACTOR: &str = "snapshot";
 /// devices advancing independently produce interleaved clocks that no single
 /// high-water mark describes.
 ///
-/// Keyed by store identity, not by origin: origin names the machine, so two
-/// stores on one host share it and would mask each other's newer ops.
+/// Keyed by (store, origin), encoded `store\u{1}origin` in the one map the
+/// wire already carries, so the message format does not change. Store alone
+/// is not an identity across hosts: the store id is a hash of the root path,
+/// so the same desktop at the same path on two hosts shares it, and a local
+/// write then covered peer ops at or below its clock that were never
+/// received. Origin alone is not one either: two stores on one host share
+/// it. A bare `store` key is the legacy form and is a wildcard for that
+/// store; it is only produced from applied receipts written before origin
+/// was recorded (and from horizons), never from local queue rows. An old
+/// peer receiving composite keys finds no bare-store entry and resends;
+/// duplicate receipts absorb that, so mixed versions degrade to resends,
+/// never to loss.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncCursor {
     seen: BTreeMap<String, Hlc>,
@@ -89,6 +99,11 @@ impl SyncCursor {
         }
     }
 
+    /// Record having seen `store`'s ops from one origin host only.
+    pub fn observe_origin(&mut self, store: &str, origin: &str, hlc: Hlc) {
+        self.observe(&cursor_key(store, origin), hlc);
+    }
+
     pub fn origins(&self) -> impl Iterator<Item = (&str, Hlc)> {
         self.seen
             .iter()
@@ -101,10 +116,33 @@ impl SyncCursor {
         self.seen.is_empty()
     }
 
-    /// Whether `op` is already covered by this cursor.
+    /// Whether `op` is already covered by this cursor: same store and same
+    /// origin at or past its clock, or a legacy bare-store wildcard (applied
+    /// receipts from before origin was recorded, and horizons).
     pub fn covers(&self, op: &crate::SyncOp) -> bool {
-        self.get(&op.store).is_some_and(|hlc| hlc >= op.hlc)
+        self.get(&cursor_key(&op.store, &op.origin))
+            .is_some_and(|hlc| hlc >= op.hlc)
+            || self.get(&op.store).is_some_and(|hlc| hlc >= op.hlc)
     }
+}
+
+/// The composite cursor/horizon key for one (store, origin) pair.
+pub(crate) fn cursor_key(store: &str, origin: &str) -> String {
+    format!("{store}\u{1}{origin}")
+}
+
+/// The store part of a cursor/horizon key, composite or legacy bare.
+pub(crate) fn cursor_key_store(key: &str) -> &str {
+    key.split('\u{1}').next().unwrap_or(key)
+}
+
+/// Whether a horizon map covers `op`: its exact (store, origin) entry, or a
+/// legacy bare-store horizon, which claims every origin below it was dropped.
+fn horizon_covers(horizons: &BTreeMap<String, Hlc>, op: &crate::SyncOp) -> bool {
+    horizons
+        .get(&cursor_key(&op.store, &op.origin))
+        .is_some_and(|hlc| *hlc >= op.hlc)
+        || horizons.get(&op.store).is_some_and(|hlc| *hlc >= op.hlc)
 }
 
 /// Whether `cursor` sits below `horizons` for any store it names.
@@ -112,9 +150,14 @@ impl SyncCursor {
 /// One store behind is all it takes: the log has a gap the peer would fall
 /// into, and no page of it can close that gap.
 fn behind_horizon(cursor: &SyncCursor, horizons: &BTreeMap<String, Hlc>) -> bool {
-    cursor
-        .origins()
-        .any(|(store, seen)| horizons.get(store).is_some_and(|hlc| *hlc > seen))
+    cursor.origins().any(|(key, seen)| {
+        // Exact key, or a legacy bare-store horizon over a composite cursor
+        // entry: both claim ops the cursor has not reached were dropped.
+        horizons.get(key).is_some_and(|hlc| *hlc > seen)
+            || horizons
+                .get(cursor_key_store(key))
+                .is_some_and(|hlc| *hlc > seen)
+    })
 }
 
 /// The version of the whole-message exchange: one `SyncRequest` in, one
@@ -201,6 +244,37 @@ pub struct SyncResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
     pub content: Vec<ContentBlob>,
+    /// Ops (or, for a snapshot whose content exceeded the byte budget,
+    /// entries) held back by the content byte budget. The receiver applies
+    /// what arrived; its advanced cursor makes the next pull continue where
+    /// this one stopped. Absent when nothing was held back, so an old peer
+    /// sees the message it always saw.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub remaining: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Raw content bytes one whole-message answer may carry. Content travels
+/// hex-encoded, so this bounds the message at about twice this; the point
+/// is that serving a delta never materialises an unbounded namespace in RAM
+/// (a 289-op personal delta was 4.83 GB against a 2 GB serve cap).
+pub(crate) const MAX_SYNC_CONTENT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// How many leading ops fit `budget`, given each op's new-content cost.
+/// The first op always fits: refusing it would stall the delta forever on
+/// one large blob, and one blob is bounded by what a single write held.
+fn budget_prefix(costs: &[u64], budget: u64) -> usize {
+    let mut spent = 0u64;
+    for (index, cost) in costs.iter().enumerate() {
+        if index > 0 && spent.saturating_add(*cost) > budget {
+            return index;
+        }
+        spent = spent.saturating_add(*cost);
+    }
+    costs.len()
 }
 
 /// The live namespace, for a peer that cannot be caught up from the log.
@@ -496,6 +570,15 @@ impl Vfs {
         batch: SyncBatch,
         with_content: bool,
     ) -> Result<SyncResponse, VfsError> {
+        self.pack_content_budget(batch, with_content, MAX_SYNC_CONTENT_BYTES)
+    }
+
+    fn pack_content_budget(
+        &self,
+        batch: SyncBatch,
+        with_content: bool,
+        budget: u64,
+    ) -> Result<SyncResponse, VfsError> {
         // Every op leaves with the size and media type of the path it names, so
         // a receiver that was told not to take the bytes can still write an
         // entry that describes the file it will hydrate later.
@@ -515,7 +598,51 @@ impl Vfs {
                 ops,
                 snapshot,
                 content: Vec::new(),
+                remaining: 0,
             });
+        }
+        // Size every blob from metadata before reading any of them: deciding
+        // what fits must not itself load the namespace into RAM.
+        let blob_size = |id: &ContentId| self.blobs.size(id).unwrap_or(0);
+        let mut remaining = 0usize;
+        if let Some(snapshot) = &snapshot {
+            // A snapshot is all-or-nothing state; it cannot be paged by
+            // truncating entries. Over budget it travels as names only:
+            // a placeholder receiver installs entries and hydrates on
+            // fetch, a content receiver refuses typed (NotHydrated)
+            // instead of the sender OOMing.
+            let mut seen: BTreeSet<&ContentId> = BTreeSet::new();
+            let mut total = 0u64;
+            for entry in &snapshot.entries {
+                if let Some(id) = &entry.content_id
+                    && seen.insert(id)
+                {
+                    total = total.saturating_add(entry.size.max(blob_size(id)));
+                }
+            }
+            if total > budget {
+                return Ok(SyncResponse {
+                    ops,
+                    remaining: snapshot.entries.len(),
+                    snapshot: Some(snapshot.clone()),
+                    content: Vec::new(),
+                });
+            }
+        } else {
+            // Page the delta: keep the longest op prefix whose unique new
+            // content fits the budget, hold the rest for the next pull.
+            let mut seen: BTreeSet<&ContentId> = BTreeSet::new();
+            let mut costs = Vec::with_capacity(ops.len());
+            for op in &ops {
+                let cost = match &op.content_id {
+                    Some(id) if seen.insert(id) => blob_size(id).max(op.size.unwrap_or(0)),
+                    _ => 0,
+                };
+                costs.push(cost);
+            }
+            let keep = budget_prefix(&costs, budget);
+            remaining = ops.len() - keep;
+            ops.truncate(keep);
         }
         let content = {
             let mut wanted: BTreeSet<&ContentId> = BTreeSet::new();
@@ -543,6 +670,7 @@ impl Vfs {
             ops,
             snapshot,
             content,
+            remaining,
         })
     }
 
@@ -593,35 +721,41 @@ impl Vfs {
     /// Everything this store has seen, expressed as a cursor.
     pub fn sync_cursor(&self) -> Result<SyncCursor, VfsError> {
         let mut cursor = SyncCursor::new();
+        // Local queue rows cover only their own (store, origin): a local
+        // write says nothing about peer ops from another host at or below
+        // its clock, and keying it by store alone masked exactly those.
         let mut statement = self
             .db
-            .prepare("SELECT store, hlc_ms, hlc_counter FROM sync_queue")?;
+            .prepare("SELECT store, origin, hlc_ms, hlc_counter FROM sync_queue")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
                 Hlc {
-                    ms: row.get(1)?,
-                    counter: row.get::<_, i64>(2)? as u32,
+                    ms: row.get(2)?,
+                    counter: row.get::<_, i64>(3)? as u32,
                 },
             ))
         })?;
         for row in rows {
-            let (origin, hlc) = row?;
-            cursor.observe(&origin, hlc);
+            let (store, origin, hlc) = row?;
+            cursor.observe_origin(&store, &origin, hlc);
         }
-        for (store, hlc) in self
+        for (key, hlc) in self
             .applied_cursor()?
             .origins()
             .map(|(s, h)| (s.to_string(), h))
         {
-            cursor.observe(&store, hlc);
+            cursor.observe(&key, hlc);
         }
         // A truncated prefix still counts as seen. Reporting a lower reading
         // here would ask peers to resend ops this store has decided not to
         // keep, and — worse — would let a peer that is genuinely behind look
-        // caught up for the stores it was compacted against.
-        for (store, hlc) in self.horizons()? {
-            cursor.observe(&store, hlc);
+        // caught up for the stores it was compacted against. Horizon keys
+        // travel verbatim: composite stays origin-scoped, legacy bare-store
+        // stays the wildcard it was recorded as.
+        for (key, hlc) in self.horizons()? {
+            cursor.observe(&key, hlc);
         }
         Ok(cursor)
     }
@@ -636,8 +770,22 @@ impl Vfs {
         cursor: &SyncCursor,
         limit: usize,
     ) -> Result<Vec<crate::SyncOp>, VfsError> {
-        let mut ops = self.pending(limit.saturating_mul(4).max(limit))?;
-        ops.retain(|op| !cursor.covers(op));
+        // Page the whole queue until `limit` uncovered ops are found or it
+        // is exhausted. Filtering one oldest window first returned zero
+        // forever once the covered prefix outgrew the window, however many
+        // unseen ops sat behind it.
+        let page = limit.max(1024);
+        let mut ops = Vec::new();
+        let mut offset = 0usize;
+        while ops.len() < limit {
+            let batch = self.pending_page(offset, page)?;
+            let exhausted = batch.len() < page;
+            offset += batch.len();
+            ops.extend(batch.into_iter().filter(|op| !cursor.covers(op)));
+            if exhausted {
+                break;
+            }
+        }
         ops.truncate(limit);
         Ok(ops)
     }
@@ -716,14 +864,10 @@ impl Vfs {
     /// keep, so a later resolution can take the newer write or ask for the
     /// content again; it cannot hand back the losing version it never had.
     fn apply_placeholder_op(&mut self, op: &crate::SyncOp) -> Result<ApplyOutcome, VfsError> {
-        if self
-            .horizons()?
-            .get(&op.store)
-            .is_some_and(|horizon| *horizon >= op.hlc)
-        {
+        if horizon_covers(&self.horizons()?, op) {
             return Ok(ApplyOutcome::Duplicate);
         }
-        if self.mark_applied(&op.store, op.hlc)? == 0 {
+        if self.mark_applied(&op.store, &op.origin, op.hlc)? == 0 {
             return Ok(ApplyOutcome::Duplicate);
         }
         if !matches!(op.kind, SyncOpKind::Upsert) {
@@ -764,14 +908,10 @@ impl Vfs {
         // it: anything at or below what was dropped is already reflected in
         // this store's state, and re-applying it would either duplicate a write
         // or read as a divergence from a head this store never lost.
-        if self
-            .horizons()?
-            .get(&op.store)
-            .is_some_and(|horizon| *horizon >= op.hlc)
-        {
+        if horizon_covers(&self.horizons()?, op) {
             return Ok(ApplyOutcome::Duplicate);
         }
-        if self.mark_applied(&op.store, op.hlc)? == 0 {
+        if self.mark_applied(&op.store, &op.origin, op.hlc)? == 0 {
             return Ok(ApplyOutcome::Duplicate);
         }
 
@@ -1376,7 +1516,12 @@ impl SnapshotStaging {
         // is a duplicate, and the receipts that said so individually are now
         // redundant — keeping them would regrow the record the snapshot exists
         // to make unnecessary.
-        for (store, hlc) in self.watermark.origins() {
+        for (key, hlc) in self.watermark.origins() {
+            // Watermark keys are (store, origin) composites or legacy bare
+            // store; the diverged/applied tables key on the bare store,
+            // while the horizon keeps the key verbatim so an origin-scoped
+            // watermark does not become a wildcard claim.
+            let store = cursor_key_store(key);
             // A divergence at or below the watermark stops being a divergence
             // here: the write it deferred is the state that was just installed.
             // One above the watermark is still open, and stays above the horizon
@@ -1385,7 +1530,7 @@ impl SnapshotStaging {
                 "DELETE FROM diverged WHERE store=?1 AND (hlc_ms,hlc_counter)<=(?2,?3)",
                 params![store, hlc.ms, i64::from(hlc.counter)],
             )?;
-            raise_horizon(&tx, store, hlc)?;
+            raise_horizon(&tx, key, hlc)?;
             tx.execute(
                 "DELETE FROM applied WHERE store=?1 AND (hlc_ms,hlc_counter)<=(?2,?3)",
                 params![store, hlc.ms, i64::from(hlc.counter)],
@@ -2502,10 +2647,8 @@ mod tests {
         assert!(b.divergences().unwrap().is_empty());
         assert_eq!(b.get("f.md").unwrap(), b"from-a");
         assert!(
-            b.horizons()
-                .unwrap()
-                .get(&op.store)
-                .is_some_and(|horizon| *horizon >= op.hlc)
+            horizon_covers(&b.horizons().unwrap(), &op),
+            "watermark horizon is origin-scoped, not bare-store"
         );
         assert_eq!(
             b.apply_remote(&op, Some(b"from-a")).unwrap(),
@@ -2778,5 +2921,125 @@ mod tests {
             b"from-a",
             "forgetting the refusal must not delete what arrived"
         );
+    }
+
+    #[test]
+    fn ops_after_pages_past_a_covered_prefix_larger_than_the_window() {
+        // Regression: filtering one oldest window (limit*4) returned zero
+        // forever once 10k covered ops preceded 5 unseen ones.
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _b) = pair(dir.path());
+        {
+            let tx = a.db.unchecked_transaction().unwrap();
+            for i in 0..10_005i64 {
+                tx.execute(
+                    "INSERT INTO sync_queue(op,path,version,created_at_ms,actor,origin,hlc_ms,hlc_counter,worktree,store)
+                     VALUES('upsert',?1,1,?2,'t','host-a',?2,0,'','store-x')",
+                    params![format!("f{i}.md"), 1_000_000 + i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let mut cursor = SyncCursor::new();
+        cursor.observe_origin(
+            "store-x",
+            "host-a",
+            Hlc {
+                ms: 1_000_000 + 9_999,
+                counter: 0,
+            },
+        );
+        let ops = a.ops_after(&cursor, 2000).unwrap();
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[0].path, "f10000.md");
+    }
+
+    #[test]
+    fn a_local_write_does_not_cover_a_peer_op_from_another_origin() {
+        // Fleet fixture: same desktop path on two hosts means same store
+        // id, different origin. The receiver's newer local write must not
+        // mask the sender's older, never-received op.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = pair(dir.path());
+        a.put("peer.md", b"from-peer", "text/markdown", Expect::Any)
+            .unwrap();
+        // Restamp a's op as the same store b holds, from another host, older
+        // than the local write b is about to make.
+        a.db.execute(
+            "UPDATE sync_queue SET store=?1, origin='host-a', hlc_ms=1000, hlc_counter=0",
+            params![b.store()],
+        )
+        .unwrap();
+        b.put("local.md", b"local", "text/markdown", Expect::Any)
+            .unwrap();
+        let cursor = b.sync_cursor().unwrap();
+        let batch = a.answer_sync(&cursor, 100).unwrap();
+        assert_eq!(batch.ops.len(), 1, "peer op masked by local write");
+        assert_eq!(batch.ops[0].path, "peer.md");
+        assert!(!cursor.covers(&batch.ops[0]));
+
+        // Applying records the real origin, and the receipt then covers
+        // that origin only, not a third host at the same clock.
+        let op = batch.ops[0].clone();
+        assert_eq!(
+            b.apply_remote(&op, Some(b"from-peer")).unwrap(),
+            ApplyOutcome::Applied
+        );
+        let recorded: String =
+            b.db.query_row("SELECT origin FROM applied", [], |row| row.get(0))
+                .unwrap();
+        assert_eq!(recorded, "host-a");
+        assert!(b.sync_cursor().unwrap().covers(&op));
+        let mut third = op.clone();
+        third.origin = "host-c".to_string();
+        assert!(!b.applied_cursor().unwrap().covers(&third));
+    }
+
+    #[test]
+    fn a_legacy_applied_receipt_still_covers_as_a_wildcard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, b) = pair(dir.path());
+        a.put("f.md", b"v1", "text/markdown", Expect::Any).unwrap();
+        let op = a.pending(1).unwrap().remove(0);
+        // Pre-fix receipt shape: origin column holds the store.
+        b.db.execute(
+            "INSERT INTO applied(store,origin,hlc_ms,hlc_counter) VALUES(?1,?1,?2,?3)",
+            params![op.store, op.hlc.ms, i64::from(op.hlc.counter)],
+        )
+        .unwrap();
+        assert!(b.applied_cursor().unwrap().covers(&op));
+        assert!(b.sync_cursor().unwrap().covers(&op));
+    }
+
+    #[test]
+    fn pack_content_pages_a_delta_to_the_byte_budget() {
+        assert_eq!(budget_prefix(&[10, 10, 10], 25), 2);
+        assert_eq!(budget_prefix(&[100, 1], 25), 1, "first op always fits");
+        assert_eq!(budget_prefix(&[], 25), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, b) = pair(dir.path());
+        for (name, byte) in [("a.bin", 7u8), ("b.bin", 8), ("c.bin", 9)] {
+            a.put(name, &[byte; 100], "application/octet-stream", Expect::Any)
+                .unwrap();
+        }
+        let batch = a.answer_sync(&b.sync_cursor().unwrap(), 100).unwrap();
+        let response = a.pack_content_budget(batch, true, 250).unwrap();
+        assert_eq!(response.ops.len(), 2);
+        assert_eq!(response.remaining, 1);
+        let carried: usize = response
+            .content
+            .iter()
+            .map(|blob| blob.data.len() / 2)
+            .sum();
+        assert!(carried <= 250, "carried {carried}");
+        // The held-back op is exactly what the next pull asks for.
+        let mut b = b;
+        b.apply_sync(&response).unwrap();
+        let next = a
+            .serve_sync(&SyncRequest::new(b.sync_cursor().unwrap(), 100))
+            .unwrap();
+        assert_eq!(next.ops.len(), 1);
+        assert_eq!(next.remaining, 0);
     }
 }
